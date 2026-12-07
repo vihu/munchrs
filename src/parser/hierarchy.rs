@@ -1,55 +1,52 @@
+//! Hierarchical nesting of extracted symbols for file outlines.
+
 use super::symbols::Symbol;
 use std::collections::HashMap;
 
-/// A node in the symbol tree with children.
+/// A node in a file's symbol tree with nested child symbols.
 #[derive(Debug, Clone)]
 pub struct SymbolNode {
+    /// The symbol at this node.
     pub symbol: Symbol,
+    /// Nested child symbols (such as methods inside a class or `impl`).
     pub children: Vec<SymbolNode>,
 }
 
-/// Build a hierarchical tree from flat symbol list.
-///
-/// Methods become children of their parent classes.
-/// Returns top-level symbols (classes and standalone functions).
+/// Builds a hierarchical tree from a flat symbol list, preserving source order.
 pub fn build_symbol_tree(symbols: &[Symbol]) -> Vec<SymbolNode> {
     let mut node_map: HashMap<&str, SymbolNode> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
 
-    for s in symbols {
+    for sym in symbols {
         node_map.insert(
-            &s.id,
+            &sym.id,
             SymbolNode {
-                symbol: s.clone(),
+                symbol: sym.clone(),
                 children: Vec::new(),
             },
         );
-        order.push(&s.id);
+        order.push(&sym.id);
     }
 
-    // Collect parent-child relationships
     let mut child_to_parent: Vec<(String, String)> = Vec::new();
-    for s in symbols {
-        if let Some(ref parent_id) = s.parent
+    for sym in symbols {
+        if let Some(ref parent_id) = sym.parent
             && node_map.contains_key(parent_id.as_str())
         {
-            child_to_parent.push((s.id.clone(), parent_id.clone()));
+            child_to_parent.push((sym.id.clone(), parent_id.clone()));
         }
     }
 
-    // Move children into parents
     for (child_id, parent_id) in &child_to_parent {
         if let Some(child_node) = node_map.remove(child_id.as_str()) {
             if let Some(parent_node) = node_map.get_mut(parent_id.as_str()) {
                 parent_node.children.push(child_node);
             } else {
-                // Parent was already moved; put child back as root
                 node_map.insert(child_id, child_node);
             }
         }
     }
 
-    // Collect roots in original order
     let mut roots = Vec::new();
     for id in &order {
         if let Some(node) = node_map.remove(*id) {
@@ -57,19 +54,6 @@ pub fn build_symbol_tree(symbols: &[Symbol]) -> Vec<SymbolNode> {
         }
     }
     roots
-}
-
-/// Flatten symbol tree with depth information.
-///
-/// Returns list of (symbol, depth) tuples for indentation.
-#[allow(dead_code)]
-pub fn flatten_tree(nodes: &[SymbolNode], depth: usize) -> Vec<(Symbol, usize)> {
-    let mut result = Vec::new();
-    for node in nodes {
-        result.push((node.symbol.clone(), depth));
-        result.extend(flatten_tree(&node.children, depth + 1));
-    }
-    result
 }
 
 #[cfg(test)]
@@ -90,7 +74,7 @@ mod tests {
             summary: String::new(),
             decorators: Vec::new(),
             keywords: Vec::new(),
-            parent: parent.map(|p| p.to_string()),
+            parent: parent.map(String::from),
             line: 1,
             end_line: 5,
             byte_offset: 0,
@@ -109,27 +93,10 @@ mod tests {
         ];
 
         let tree = build_symbol_tree(&symbols);
-        assert_eq!(tree.len(), 2); // MyClass + standalone
+        assert_eq!(tree.len(), 2);
         assert_eq!(tree[0].symbol.name, "MyClass");
         assert_eq!(tree[0].children.len(), 1);
         assert_eq!(tree[0].children[0].symbol.name, "method");
         assert_eq!(tree[1].symbol.name, "standalone");
-    }
-
-    #[test]
-    fn test_flatten_tree() {
-        let class_id = make_symbol_id("test.py", "MyClass", "class");
-        let symbols = vec![
-            make_test_symbol("MyClass", "class", None),
-            make_test_symbol("method", "method", Some(&class_id)),
-        ];
-
-        let tree = build_symbol_tree(&symbols);
-        let flat = flatten_tree(&tree, 0);
-        assert_eq!(flat.len(), 2);
-        assert_eq!(flat[0].0.name, "MyClass");
-        assert_eq!(flat[0].1, 0);
-        assert_eq!(flat[1].0.name, "method");
-        assert_eq!(flat[1].1, 1);
     }
 }

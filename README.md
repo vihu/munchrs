@@ -3,9 +3,9 @@
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/vihu/munchrs/ci.yml)
 ![GitHub Release](https://img.shields.io/github/v/release/vihu/munchrs)
 
-A fast, token-efficient MCP server for codebase indexing and symbol retrieval.
+A fast, token-efficient codebase indexing and symbol retrieval CLI for AI coding agents.
 
-**munchrs** is a Rust binary that indexes codebases using tree-sitter AST parsing and exposes tools over the Model Context Protocol (MCP) via stdio transport. It gives AI assistants structured access to your codebase — symbols, outlines, and full-text search — without dumping entire files into context.
+**munchrs** is a single static Rust binary that indexes codebases using tree-sitter AST parsing into per-repository SQLite WAL databases with FTS5/BM25 search, git-aware auto-sync, spec-compliant [TOON v4.4](https://toonformat.dev) output, and an embedded `agentskills.io` `SKILL.md`.
 
 ## Install
 
@@ -14,105 +14,80 @@ Download a prebuilt binary from [Releases](https://github.com/vihu/munchrs/relea
 ```sh
 git clone https://github.com/vihu/munchrs.git
 cd munchrs
-just build
+cargo build --release
 # Binary at target/release/munchrs
 ```
 
-## Token Savings
-
-Instead of dumping entire files into an LLM context window, munchrs returns only the structure and symbols you need. Measured on the munchrs codebase itself (22 Rust files, 5,309 lines, ~42k tokens):
-
-| Approach              | What's sent to the LLM                                     | Est. tokens |
-| --------------------- | ---------------------------------------------------------- | ----------- |
-| Read all source files | 22 files verbatim                                          | ~42,000     |
-| Read 2 relevant files | `server.rs` + `extractor.rs`                               | ~15,000     |
-| munchrs tools         | repo outline + file tree + 2 file outlines + symbol search | ~1,900      |
-
-A typical "understand the codebase and find a function" workflow uses **~95% fewer tokens** compared to reading all files, or **~87% fewer** compared to reading just the right files.
-
-## MCP Configuration
-
-### Claude Code
+Install the embedded agent skill:
 
 ```sh
-claude mcp add munchrs /path/to/munchrs
+munchrs skill install --agent claude       # ~/.claude/skills/munchrs/SKILL.md
+munchrs skill install --agent antigravity  # ~/.gemini/config/skills/munchrs/SKILL.md
+munchrs skill install --agent universal    # ~/.agents/skills/munchrs/SKILL.md
+munchrs skill print                        # print SKILL.md to stdout
 ```
 
-### With `.mcp.json`
+## Quick Start
 
-Add the following to your `.mcp.json` (user/project scoped):
+All repo-scoped commands default to the current working directory and sync git changes automatically:
 
+```sh
+cd /path/to/repo
+munchrs index                              # incremental by default (--full to rebuild)
+munchrs outline                            # repo overview (languages, symbol kinds, dirs)
+munchrs tree src/                          # indexed file tree
+munchrs find "parse_file" --kind function  # FTS5/BM25 symbol search
+munchrs outline src/storage/db.rs          # file symbol outline
+munchrs show "src/storage/db.rs::IndexStore.open#method" --bundle
+munchrs importers src/storage/db.rs        # files importing a target
+munchrs callers parse_file                 # call sites invoking a symbol
+munchrs refs RepoMeta                      # references and call sites
+munchrs grep "SCHEMA_VERSION" --glob "*.rs"
+munchrs slice Cargo.toml 1:40
 ```
-  "mcpServers": {
-    "munchrs": {
-      "type": "stdio",
-      "command": "/path/to/munchrs",
-      "args": [],
-      "env": {}
-    }
-  }
-```
 
-## Tools
+## Commands
 
-| Tool               | Description                                     |
-| ------------------ | ----------------------------------------------- |
-| `index_folder`     | Index a local folder containing source code     |
-| `list_repos`       | List all indexed repositories                   |
-| `get_file_tree`    | Get the file tree of an indexed repository      |
-| `get_file_outline` | Get all symbols in a file with signatures       |
-| `get_symbol`       | Get full source code of a specific symbol       |
-| `get_symbols`      | Get source code of multiple symbols in one call |
-| `search_symbols`   | Search for symbols matching a query             |
-| `search_text`      | Full-text search across indexed file contents   |
-| `get_repo_outline` | High-level overview of a repository             |
-| `invalidate_cache` | Delete index, forcing re-index                  |
+| Command | Description |
+| --- | --- |
+| `munchrs index [PATH]` | Index a local folder (incremental by default; `--full`, `--ignore`) |
+| `munchrs repos` | List all indexed repositories |
+| `munchrs drop [REPO]` | Remove an indexed repository from `~/.munchrs/repos/` |
+| `munchrs outline [FILE]` | Repository overview (no file) or hierarchical file symbol outline |
+| `munchrs tree [PREFIX]` | Indexed file tree with language and symbol counts |
+| `munchrs find <QUERY>` | FTS5/BM25 ranked symbol search (`--kind`, `--lang`, `--glob`, `-n`) |
+| `munchrs grep <QUERY>` | Case-insensitive full-text search across indexed files |
+| `munchrs show <ID...>` | Fetch symbol source (`--bundle`, `--context N`, `--verify`) |
+| `munchrs slice <FILE> <START:END>` | Read an inclusive 1-indexed line range from a file |
+| `munchrs importers <TARGET>` | Find files importing a file or module |
+| `munchrs refs <SYMBOL>` | Find references and call sites for a symbol |
+| `munchrs callers <SYMBOL>` | Find call sites invoking a symbol |
+| `munchrs skill print\|install` | Print or install the embedded `SKILL.md` |
+
+## Output Formats
+
+Pass `--format toon|json|plain` on any command:
+
+- Structured commands default to spec-compliant TOON v4.4 with pipe delimiters (`|`).
+- Source commands (`show`, `slice`) default to readable plain text blocks.
+- Errors write to `stderr` with exit code `2` for not-found/invalid input and `1` for runtime failures.
 
 ## Supported Languages
 
-Python, JavaScript, TypeScript, Go, Rust, Java, PHP, Dart, C#, C, C++, Swift, Elixir, Erlang
+Python, JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), Go, Rust, Java, PHP, Dart, C#, C, C++, Swift, Elixir, Erlang.
 
 ## Environment Variables
 
-| Variable             | Description                                             |
-| -------------------- | ------------------------------------------------------- |
-| `MUNCHRS_LOG_LEVEL`  | Log level (default: `info`)                             |
-| `MUNCHRS_LOG_FILE`   | Path to log file (logs to stderr if unset)              |
-| `CODE_INDEX_PATH`    | Custom index storage directory (default: `~/.munchrs/`) |
-| `OPENROUTER_API_KEY` | API key for AI-powered symbol summarization (optional)  |
-
-## Recommended CLAUDE.md Instructions
-
-Add the following to your project's `CLAUDE.md` to teach it how to use munchrs efficiently:
-
-```markdown
-## Codebase Exploration
-
-When a `munchrs` MCP server is available, prefer it over raw file reads for codebase exploration:
-
-- Use `list_repos` to check if the repo is already indexed; if not, use `index_folder` to index it
-- Use `get_repo_outline` for a high-level overview of the codebase (directories, languages, symbol counts)
-- Use `get_file_tree` to browse the project structure before diving into specific files
-- Use `get_file_outline` to see all symbols in a file with their signatures — avoid reading entire files
-- Use `search_symbols` to find functions, classes, or types by name across the repo
-- Use `get_symbol` to fetch the full source of a specific symbol instead of reading the whole file
-- Use `get_symbols` to batch-fetch multiple symbols in one call when you need several
-- Use `search_text` as a fallback for grep-like searches (string literals, comments, config values)
-- Use `invalidate_cache` only when the index seems stale or corrupt — it forces a full re-index
-```
+| Variable | Description |
+| --- | --- |
+| `CODE_INDEX_PATH` | Custom index storage directory (default: `~/.munchrs/`) |
+| `MUNCHRS_LOG_LEVEL` | Log level filter (default: `warn`) |
+| `MUNCHRS_LOG_FILE` | Path to log file (logs to `stderr` if unset) |
+| `MUNCHRS_MAX_INDEX_FILES` | Maximum indexed files per repository (default: `10000`) |
 
 ## Credits
 
-- All credit for the original python implementation goes to: https://github.com/jgravelle/jcodemunch-mcp
-
-### Differences from [jcodemunch-mcp](https://github.com/jgravelle/jcodemunch-mcp)
-
-- **Language:** Rust (single static binary) vs Python
-- **Storage:** reads from original files on disk — no file copies in the index
-- **Index layout:** nested `~/.munchrs/<owner>/<name>/` vs flat `~/.code-index/<slug>`
-- **Additional languages:** Elixir and Erlang support
-- **Summarization:** OpenRouter as the LLM gateway vs direct OpenAI/Gemini APIs
-- **Output format:** compact [toon](https://github.com/toon-format/toon) fmt vs JSON with metadata envelopes
+Originally inspired by [jcodemunch-mcp](https://github.com/jgravelle/jcodemunch-mcp).
 
 ## License
 

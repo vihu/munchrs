@@ -1,33 +1,74 @@
-use super::{
-    languages::{LANGUAGE_REGISTRY, LanguageSpec},
-    symbols::{Symbol, compute_content_hash, make_symbol_id},
+//! Generic tree-sitter symbol extractor and parser factory.
+
+use super::beam::{parse_elixir_symbols, parse_erlang_symbols};
+use super::cpp::{
+    extract_cpp_name, extract_cpp_namespace_name, is_cpp_function_declaration,
+    is_cpp_type_container, nearest_cpp_template_wrapper, parse_cpp_symbols,
 };
-use std::collections::HashMap;
+use super::graph::extract_graph_info;
+use super::languages::{LANGUAGE_REGISTRY, LanguageSpec, display_language};
+use super::symbols::{ParsedFile, Symbol, compute_content_hash, make_symbol_id};
+use crate::summarizer::truncate_chars;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser, Tree};
 
-/// Parse source code and extract symbols using tree-sitter.
-pub fn parse_file(content: &str, filename: &str, language: &str) -> Vec<Symbol> {
+/// Maximum signature character length for extracted constants.
+const MAX_CONSTANT_SIG_CHARS: usize = 100;
+
+/// JS/TS variable initializer kinds treated as function symbols.
+const VARIABLE_FUNCTION_TYPES: &[&str] = &[
+    "arrow_function",
+    "function_expression",
+    "generator_function",
+];
+
+/// Parses source code and extracts symbols, imports, and call/type references.
+pub fn parse_file(content: &str, filename: &str, language: &str) -> ParsedFile {
     let Some(spec) = LANGUAGE_REGISTRY.get(language) else {
-        return Vec::new();
+        return ParsedFile::default();
     };
 
     let source_bytes = content.as_bytes();
 
-    let mut symbols = if language == "cpp" {
-        parse_cpp_symbols(source_bytes, filename)
-    } else if language == "elixir" {
-        parse_elixir_symbols(source_bytes, filename)
-    } else if language == "erlang" {
-        parse_erlang_symbols(source_bytes, filename)
-    } else {
-        parse_with_spec(source_bytes, filename, language, spec)
+    let (mut symbols, tree, effective_lang) = match language {
+        "cpp" => parse_cpp_symbols(source_bytes, filename),
+        "elixir" => {
+            let (syms, t) = parse_elixir_symbols(source_bytes, filename);
+            (syms, t, "elixir")
+        }
+        "erlang" => {
+            let (syms, t) = parse_erlang_symbols(source_bytes, filename);
+            (syms, t, "erlang")
+        }
+        _ => {
+            let (syms, t) = parse_with_spec(source_bytes, filename, language, spec);
+            (syms, t, display_language(language))
+        }
     };
 
     disambiguate_overloads(&mut symbols);
-    symbols
+
+    let (imports, imports_text, references) = match tree {
+        Some(ref parsed_tree) => {
+            extract_graph_info(parsed_tree, source_bytes, effective_lang, &symbols)
+        }
+        None => (Vec::new(), String::new(), Vec::new()),
+    };
+
+    ParsedFile {
+        symbols,
+        imports,
+        references,
+        imports_text,
+    }
 }
 
-/// Get a tree-sitter parser for a language name.
+/// Parses `source_bytes` with the named tree-sitter grammar.
+pub(crate) fn parse_tree(ts_language: &str, source_bytes: &[u8]) -> Option<Tree> {
+    let mut parser = get_parser(ts_language)?;
+    parser.parse(source_bytes, None)
+}
+
 fn get_parser(ts_language: &str) -> Option<Parser> {
     let mut parser = Parser::new();
 
@@ -53,127 +94,35 @@ fn get_parser(ts_language: &str) -> Option<Parser> {
     ok.ok().map(|()| parser)
 }
 
-fn parse_tree(ts_language: &str, source_bytes: &[u8]) -> Option<Tree> {
-    let mut parser = get_parser(ts_language)?;
-    parser.parse(source_bytes, None)
-}
-
 fn parse_with_spec(
     source_bytes: &[u8],
     filename: &str,
     language: &str,
     spec: &LanguageSpec,
-) -> Vec<Symbol> {
+) -> (Vec<Symbol>, Option<Tree>) {
     let Some(tree) = parse_tree(spec.ts_language, source_bytes) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
 
+    let display_lang = display_language(language);
     let mut symbols = Vec::new();
     walk_tree(
         tree.root_node(),
         spec,
         source_bytes,
         filename,
-        language,
+        display_lang,
         &mut symbols,
         None,
         &[],
         0,
     );
-    symbols
-}
-
-fn parse_cpp_symbols(source_bytes: &[u8], filename: &str) -> Vec<Symbol> {
-    let cpp_spec = match LANGUAGE_REGISTRY.get("cpp") {
-        Some(s) => s,
-        None => return Vec::new(),
-    };
-
-    let mut cpp_symbols = Vec::new();
-    let mut cpp_error_nodes: usize = usize::MAX;
-
-    if let Some(tree) = parse_tree("cpp", source_bytes) {
-        cpp_error_nodes = count_error_nodes(tree.root_node());
-        walk_tree(
-            tree.root_node(),
-            cpp_spec,
-            source_bytes,
-            filename,
-            "cpp",
-            &mut cpp_symbols,
-            None,
-            &[],
-            0,
-        );
-    }
-
-    // Non-headers are always C++.
-    if !filename.to_lowercase().ends_with(".h") {
-        return cpp_symbols;
-    }
-
-    // Header auto-detection: parse both C++ and C, prefer better parse quality.
-    let c_spec = match LANGUAGE_REGISTRY.get("c") {
-        Some(s) => s,
-        None => return cpp_symbols,
-    };
-
-    let mut c_symbols = Vec::new();
-    let mut c_error_nodes: usize = usize::MAX;
-
-    if let Some(tree) = parse_tree("c", source_bytes) {
-        c_error_nodes = count_error_nodes(tree.root_node());
-        walk_tree(
-            tree.root_node(),
-            c_spec,
-            source_bytes,
-            filename,
-            "c",
-            &mut c_symbols,
-            None,
-            &[],
-            0,
-        );
-    }
-
-    // If only one parser yields symbols, use that.
-    if !cpp_symbols.is_empty() && c_symbols.is_empty() {
-        return cpp_symbols;
-    }
-    if !c_symbols.is_empty() && cpp_symbols.is_empty() {
-        return c_symbols;
-    }
-    if cpp_symbols.is_empty() && c_symbols.is_empty() {
-        return cpp_symbols;
-    }
-
-    // Both yielded: choose fewer parse errors first, then richer output.
-    if c_error_nodes < cpp_error_nodes {
-        return c_symbols;
-    }
-    if cpp_error_nodes < c_error_nodes {
-        return cpp_symbols;
-    }
-
-    // Same error quality: use lexical signal to break ties for `.h`.
-    if looks_like_cpp_header(source_bytes) {
-        if cpp_symbols.len() >= c_symbols.len() {
-            return cpp_symbols;
-        }
-    } else {
-        return c_symbols;
-    }
-
-    if c_symbols.len() > cpp_symbols.len() {
-        return c_symbols;
-    }
-
-    cpp_symbols
+    (symbols, Some(tree))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_tree(
-    node: Node,
+pub(crate) fn walk_tree(
+    node: Node<'_>,
     spec: &LanguageSpec,
     source_bytes: &[u8],
     filename: &str,
@@ -183,7 +132,6 @@ fn walk_tree(
     scope_parts: &[String],
     class_scope_depth: usize,
 ) {
-    // Dart: function_signature inside method_signature is handled by method_signature
     if node.kind() == "function_signature"
         && let Some(parent) = node.parent()
         && parent.kind() == "method_signature"
@@ -195,7 +143,6 @@ fn walk_tree(
     let mut local_scope_parts = scope_parts.to_vec();
     let mut next_parent = parent_symbol;
     let mut next_class_scope_depth = class_scope_depth;
-    // Temp storage to hold the symbol while we recurse
     let mut extracted_symbol: Option<Symbol> = None;
 
     if is_cpp
@@ -205,9 +152,7 @@ fn walk_tree(
         local_scope_parts.push(ns_name);
     }
 
-    // Check if this node is a symbol
     if spec.symbol_node_types.contains_key(node.kind()) {
-        // C++ declarations: filter non-function declarations
         let skip = is_cpp
             && (node.kind() == "declaration" || node.kind() == "field_declaration")
             && !is_cpp_function_declaration(node);
@@ -240,7 +185,6 @@ fn walk_tree(
         next_parent = Some(sym);
     }
 
-    // Check for arrow/function-expression variable assignments in JS/TS
     if node.kind() == "variable_declarator"
         && (language == "javascript" || language == "typescript")
         && let Some(var_func) =
@@ -249,15 +193,13 @@ fn walk_tree(
         symbols.push(var_func);
     }
 
-    // Check for constant patterns (top-level assignments with UPPER_CASE names)
     if spec.constant_patterns.contains(&node.kind())
         && parent_symbol.is_none()
-        && let Some(const_symbol) = extract_constant(node, spec, source_bytes, filename, language)
+        && let Some(const_symbol) = extract_constant(node, source_bytes, filename, language)
     {
         symbols.push(const_symbol);
     }
 
-    // Recurse into children
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         walk_tree(
@@ -276,7 +218,7 @@ fn walk_tree(
 
 #[allow(clippy::too_many_arguments)]
 fn extract_symbol(
-    node: Node,
+    node: Node<'_>,
     spec: &LanguageSpec,
     source_bytes: &[u8],
     filename: &str,
@@ -285,7 +227,7 @@ fn extract_symbol(
     scope_parts: &[String],
     class_scope_depth: usize,
 ) -> Option<Symbol> {
-    let mut kind = spec.symbol_node_types.get(node.kind())?.to_string();
+    let mut kind = (*spec.symbol_node_types.get(node.kind())?).to_string();
 
     if node.has_error() {
         return None;
@@ -296,28 +238,27 @@ fn extract_symbol(
         return None;
     }
 
-    let qualified_name;
-    if language == "cpp" {
-        if let Some(parent) = parent_symbol {
-            qualified_name = format!("{}.{}", parent.qualified_name, name);
-        } else if !scope_parts.is_empty() {
-            let mut parts = scope_parts.to_vec();
-            parts.push(name.clone());
-            qualified_name = parts.join(".");
-        } else {
-            qualified_name = name.clone();
-        }
+    let qualified_name = if language == "cpp" {
         if kind == "function" && class_scope_depth > 0 {
             kind = "method".to_string();
         }
+        if let Some(parent) = parent_symbol {
+            format!("{}.{name}", parent.qualified_name)
+        } else if !scope_parts.is_empty() {
+            let mut parts = scope_parts.to_vec();
+            parts.push(name.clone());
+            parts.join(".")
+        } else {
+            name.clone()
+        }
     } else if let Some(parent) = parent_symbol {
-        qualified_name = format!("{}.{}", parent.name, name);
         if kind == "function" {
             kind = "method".to_string();
         }
+        format!("{}.{name}", parent.name)
     } else {
-        qualified_name = name.clone();
-    }
+        name.clone()
+    };
 
     let signature_node = if language == "cpp" {
         nearest_cpp_template_wrapper(node).unwrap_or(node)
@@ -333,7 +274,6 @@ fn extract_symbol(
     let mut end_byte = node.end_byte();
     let mut end_line_num = node.end_position().row + 1;
 
-    // Dart: function_signature/method_signature have their body as next sibling
     if (node.kind() == "function_signature" || node.kind() == "method_signature")
         && let Some(next_sib) = node.next_named_sibling()
         && next_sib.kind() == "function_body"
@@ -366,13 +306,21 @@ fn extract_symbol(
     })
 }
 
-fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<String> {
-    // Erlang: fun_decl has name in first function_clause child's first atom
+fn extract_name(node: Node<'_>, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<String> {
+    if node.kind() == "impl_item" && spec.ts_language == "rust" {
+        let type_node = node.child_by_field_name("type")?;
+        let type_name = node_text(type_node, source_bytes);
+        if let Some(trait_node) = node.child_by_field_name("trait") {
+            let trait_name = node_text(trait_node, source_bytes);
+            return Some(format!("{trait_name} for {type_name}"));
+        }
+        return Some(type_name);
+    }
+
     if node.kind() == "fun_decl" {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "function_clause" {
-                // First child of function_clause is the function name atom
                 let mut inner_cursor = child.walk();
                 for inner in child.children(&mut inner_cursor) {
                     if inner.kind() == "atom" {
@@ -384,8 +332,7 @@ fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<
         return None;
     }
 
-    // Erlang: type_alias has name in type_name child's atom
-    if node.kind() == "type_alias" || node.kind() == "opaque" {
+    if (node.kind() == "type_alias" || node.kind() == "opaque") && spec.ts_language == "erlang" {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "type_name" {
@@ -400,18 +347,10 @@ fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<
         return None;
     }
 
-    // Erlang: record_decl has name as direct atom child
     if node.kind() == "record_decl" {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "atom" {
-                return Some(node_text(child, source_bytes));
-            }
-        }
-        return None;
+        return find_child_by_kind(node, "atom").map(|c| node_text(c, source_bytes));
     }
 
-    // Go: type_declaration name is in type_spec child
     if node.kind() == "type_declaration" {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -424,18 +363,10 @@ fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<
         return None;
     }
 
-    // Dart: mixin_declaration has identifier as direct child
     if node.kind() == "mixin_declaration" {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "identifier" {
-                return Some(node_text(child, source_bytes));
-            }
-        }
-        return None;
+        return find_child_by_kind(node, "identifier").map(|c| node_text(c, source_bytes));
     }
 
-    // Dart: method_signature wraps function_signature or getter_signature
     if node.kind() == "method_signature" {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -448,15 +379,8 @@ fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<
         return None;
     }
 
-    // Dart: type_alias name is the first type_identifier child
-    if node.kind() == "type_alias" {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "type_identifier" {
-                return Some(node_text(child, source_bytes));
-            }
-        }
-        return None;
+    if node.kind() == "type_alias" && spec.ts_language == "dart" {
+        return find_child_by_kind(node, "type_identifier").map(|c| node_text(c, source_bytes));
     }
 
     let field_name = spec.name_fields.get(node.kind())?;
@@ -466,7 +390,6 @@ fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<
         return extract_cpp_name(name_node, source_bytes);
     }
 
-    // C function_definition: declarator is a function_declarator, unwrap
     let mut current = name_node;
     while matches!(
         current.kind(),
@@ -482,82 +405,9 @@ fn extract_name(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Option<
     Some(node_text(current, source_bytes))
 }
 
-fn extract_cpp_name(name_node: Node, source_bytes: &[u8]) -> Option<String> {
-    let wrapper_types = [
-        "function_declarator",
-        "pointer_declarator",
-        "reference_declarator",
-        "array_declarator",
-        "parenthesized_declarator",
-        "attributed_declarator",
-        "init_declarator",
-    ];
-
-    let mut current = name_node;
-    while wrapper_types.contains(&current.kind()) {
-        if let Some(inner) = current.child_by_field_name("declarator") {
-            current = inner;
-        } else {
-            break;
-        }
-    }
-
-    // Prefer typed name children
-    if (current.kind() == "qualified_identifier" || current.kind() == "scoped_identifier")
-        && let Some(n) = current.child_by_field_name("name")
-    {
-        let text = node_text(n, source_bytes);
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-
-    if let Some(name) = find_cpp_name_in_subtree(current, source_bytes) {
-        return Some(name);
-    }
-
-    let text = node_text(current, source_bytes);
-    if text.is_empty() { None } else { Some(text) }
-}
-
-fn find_cpp_name_in_subtree(node: Node, source_bytes: &[u8]) -> Option<String> {
-    let direct_types = [
-        "identifier",
-        "field_identifier",
-        "operator_name",
-        "destructor_name",
-        "type_identifier",
-    ];
-
-    if direct_types.contains(&node.kind()) {
-        let text = node_text(node, source_bytes);
-        if !text.is_empty() {
-            return Some(text);
-        }
-        return None;
-    }
-
-    if (node.kind() == "qualified_identifier" || node.kind() == "scoped_identifier")
-        && let Some(n) = node.child_by_field_name("name")
-    {
-        return find_cpp_name_in_subtree(n, source_bytes);
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.is_named()
-            && let Some(found) = find_cpp_name_in_subtree(child, source_bytes)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn build_signature(node: Node, source_bytes: &[u8]) -> String {
+fn build_signature(node: Node<'_>, source_bytes: &[u8]) -> String {
     let end_byte = if node.kind() == "template_declaration" {
         let inner = node.child_by_field_name("declaration").or_else(|| {
-            // fallback: last named child
             let count = node.named_child_count();
             if count > 0 {
                 node.named_child((count - 1) as u32)
@@ -567,11 +417,9 @@ fn build_signature(node: Node, source_bytes: &[u8]) -> String {
         });
 
         if let Some(inner) = inner {
-            if let Some(body) = inner.child_by_field_name("body") {
-                body.start_byte()
-            } else {
-                inner.end_byte()
-            }
+            inner
+                .child_by_field_name("body")
+                .map_or_else(|| inner.end_byte(), |b| b.start_byte())
         } else {
             node.end_byte()
         }
@@ -588,7 +436,7 @@ fn build_signature(node: Node, source_bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn extract_docstring(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> String {
+fn extract_docstring(node: Node<'_>, spec: &LanguageSpec, source_bytes: &[u8]) -> String {
     match spec.docstring_strategy {
         "next_sibling_string" => extract_python_docstring(node, source_bytes),
         "preceding_comment" => extract_preceding_comments(node, source_bytes),
@@ -596,10 +444,9 @@ fn extract_docstring(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> St
     }
 }
 
-fn extract_python_docstring(node: Node, source_bytes: &[u8]) -> String {
-    let body = match node.child_by_field_name("body") {
-        Some(b) => b,
-        None => return String::new(),
+fn extract_python_docstring(node: Node<'_>, source_bytes: &[u8]) -> String {
+    let Some(body) = node.child_by_field_name("body") else {
+        return String::new();
     };
 
     if body.child_count() == 0 {
@@ -609,36 +456,31 @@ fn extract_python_docstring(node: Node, source_bytes: &[u8]) -> String {
     let mut cursor = body.walk();
     for child in body.children(&mut cursor) {
         if child.kind() == "expression_statement" {
-            // Check field "expression"
             if let Some(expr) = child.child_by_field_name("expression")
                 && expr.kind() == "string"
             {
-                let doc = node_text(expr, source_bytes);
-                return strip_quotes(&doc);
+                return strip_quotes(&node_text(expr, source_bytes));
             }
-            // Handle tree-sitter-python 0.21+ string format
             if child.child_count() > 0
                 && let Some(first) = child.child(0)
                 && (first.kind() == "string" || first.kind() == "concatenated_string")
             {
-                let doc = node_text(first, source_bytes);
-                return strip_quotes(&doc);
+                return strip_quotes(&node_text(first, source_bytes));
             }
         } else if child.kind() == "string" {
-            let doc = node_text(child, source_bytes);
-            return strip_quotes(&doc);
+            return strip_quotes(&node_text(child, source_bytes));
         }
     }
 
     String::new()
 }
 
-fn strip_quotes(text: &str) -> String {
+pub(crate) fn strip_quotes(text: &str) -> String {
     let t = text.trim();
-    if t.len() >= 6 && (t.starts_with("\"\"\"") && t.ends_with("\"\"\"")) {
+    if t.len() >= 6 && t.starts_with("\"\"\"") && t.ends_with("\"\"\"") {
         return t[3..t.len() - 3].trim().to_string();
     }
-    if t.len() >= 6 && (t.starts_with("'''") && t.ends_with("'''")) {
+    if t.len() >= 6 && t.starts_with("'''") && t.ends_with("'''") {
         return t[3..t.len() - 3].trim().to_string();
     }
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
@@ -650,13 +492,15 @@ fn strip_quotes(text: &str) -> String {
     t.to_string()
 }
 
-fn extract_preceding_comments(node: Node, source_bytes: &[u8]) -> String {
+fn extract_preceding_comments(node: Node<'_>, source_bytes: &[u8]) -> String {
     let mut comments = Vec::new();
-
-    // Walk backwards through siblings, skipping annotations/decorators
     let mut prev = node.prev_named_sibling();
+
     while let Some(p) = prev {
-        if p.kind() == "annotation" || p.kind() == "marker_annotation" {
+        if matches!(
+            p.kind(),
+            "annotation" | "marker_annotation" | "attribute_item" | "decorator"
+        ) {
             prev = p.prev_named_sibling();
             continue;
         }
@@ -668,8 +512,7 @@ fn extract_preceding_comments(node: Node, source_bytes: &[u8]) -> String {
             p.kind(),
             "comment" | "line_comment" | "block_comment" | "documentation_comment"
         ) {
-            let comment_text = node_text(p, source_bytes);
-            comments.insert(0, comment_text);
+            comments.insert(0, node_text(p, source_bytes));
             prev = p.prev_named_sibling();
         } else {
             break;
@@ -680,11 +523,10 @@ fn extract_preceding_comments(node: Node, source_bytes: &[u8]) -> String {
         return String::new();
     }
 
-    let docstring = comments.join("\n");
-    clean_comment_markers(&docstring)
+    clean_comment_markers(&comments.join("\n"))
 }
 
-fn clean_comment_markers(text: &str) -> String {
+pub(crate) fn clean_comment_markers(text: &str) -> String {
     let mut cleaned = Vec::new();
     for line in text.lines() {
         let mut l = line.trim().to_string();
@@ -707,16 +549,14 @@ fn clean_comment_markers(text: &str) -> String {
     cleaned.join("\n").trim().to_string()
 }
 
-fn extract_decorators(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> Vec<String> {
-    let decorator_type = match spec.decorator_node_type {
-        Some(dt) => dt,
-        None => return Vec::new(),
+fn extract_decorators(node: Node<'_>, spec: &LanguageSpec, source_bytes: &[u8]) -> Vec<String> {
+    let Some(decorator_type) = spec.decorator_node_type else {
+        return Vec::new();
     };
 
     let mut decorators = Vec::new();
 
     if spec.decorator_from_children {
-        // C#: attribute_list nodes are direct children of the declaration
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == decorator_type {
@@ -724,7 +564,6 @@ fn extract_decorators(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> V
             }
         }
     } else {
-        // Other languages: decorators are preceding siblings
         let mut prev = node.prev_named_sibling();
         while let Some(p) = prev {
             if p.kind() == decorator_type {
@@ -739,21 +578,14 @@ fn extract_decorators(node: Node, spec: &LanguageSpec, source_bytes: &[u8]) -> V
     decorators
 }
 
-const VARIABLE_FUNCTION_TYPES: &[&str] = &[
-    "arrow_function",
-    "function_expression",
-    "generator_function",
-];
-
 fn extract_variable_function(
-    node: Node,
+    node: Node<'_>,
     spec: &LanguageSpec,
     source_bytes: &[u8],
     filename: &str,
     language: &str,
     parent_symbol: Option<&Symbol>,
 ) -> Option<Symbol> {
-    // node is a variable_declarator
     let name_node = node.child_by_field_name("name")?;
     if name_node.kind() != "identifier" {
         return None;
@@ -766,13 +598,11 @@ fn extract_variable_function(
 
     let name = node_text(name_node, source_bytes);
 
-    let (kind, qualified_name) = if let Some(parent) = parent_symbol {
-        ("method".to_string(), format!("{}.{}", parent.name, name))
-    } else {
-        ("function".to_string(), name.clone())
+    let (kind, qualified_name) = match parent_symbol {
+        Some(parent) => ("method".to_string(), format!("{}.{name}", parent.name)),
+        None => ("function".to_string(), name.clone()),
     };
 
-    // Signature: use the full declaration statement
     let mut sig_node = node;
     if let Some(parent) = node.parent()
         && matches!(
@@ -782,7 +612,6 @@ fn extract_variable_function(
     {
         sig_node = parent;
     }
-    // Walk up through export_statement wrapper
     if let Some(parent) = sig_node.parent()
         && parent.kind() == "export_statement"
     {
@@ -794,8 +623,7 @@ fn extract_variable_function(
 
     let start_byte = sig_node.start_byte();
     let end_byte = sig_node.end_byte();
-    let symbol_bytes = &source_bytes[start_byte..end_byte];
-    let c_hash = compute_content_hash(symbol_bytes);
+    let c_hash = compute_content_hash(&source_bytes[start_byte..end_byte]);
 
     Some(Symbol {
         id: make_symbol_id(filename, &qualified_name, &kind),
@@ -819,141 +647,76 @@ fn extract_variable_function(
 }
 
 fn extract_constant(
-    node: Node,
-    _spec: &LanguageSpec,
+    node: Node<'_>,
     source_bytes: &[u8],
     filename: &str,
     language: &str,
 ) -> Option<Symbol> {
     fn is_upper_case_name(name: &str) -> bool {
-        name.chars()
-            .all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
-            || (name.len() > 1
-                && name.chars().next().is_some_and(|c| c.is_uppercase())
-                && name.contains('_'))
+        !name.is_empty()
+            && (name
+                .chars()
+                .all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
+                || (name.len() > 1
+                    && name.chars().next().is_some_and(char::is_uppercase)
+                    && name.contains('_')))
     }
 
-    // Python: assignment
-    if node.kind() == "assignment" {
-        let left = node.child_by_field_name("left")?;
-        if left.kind() != "identifier" {
-            return None;
-        }
-        let name = node_text(left, source_bytes);
-        if !is_upper_case_name(&name) {
-            return None;
-        }
-        let sig = node_text(node, source_bytes);
-        let sig = if sig.len() > 100 { &sig[..100] } else { &sig };
-        let const_bytes = &source_bytes[node.start_byte()..node.end_byte()];
-        let c_hash = compute_content_hash(const_bytes);
-        return Some(Symbol {
-            id: make_symbol_id(filename, &name, "constant"),
-            file: filename.to_string(),
-            name: name.clone(),
-            qualified_name: name,
-            kind: "constant".to_string(),
-            language: language.to_string(),
-            signature: sig.to_string(),
-            docstring: String::new(),
-            summary: String::new(),
-            decorators: Vec::new(),
-            keywords: Vec::new(),
-            parent: None,
-            line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
-            byte_offset: node.start_byte(),
-            byte_length: node.end_byte() - node.start_byte(),
-            content_hash: c_hash,
-        });
-    }
-
-    // C preprocessor #define macros
-    if node.kind() == "preproc_def" {
-        let name_node = node.child_by_field_name("name")?;
-        let name = node_text(name_node, source_bytes);
-        if !is_upper_case_name(&name) {
-            return None;
-        }
-        let sig = node_text(node, source_bytes);
-        let sig = if sig.len() > 100 { &sig[..100] } else { &sig };
-        let const_bytes = &source_bytes[node.start_byte()..node.end_byte()];
-        let c_hash = compute_content_hash(const_bytes);
-        return Some(Symbol {
-            id: make_symbol_id(filename, &name, "constant"),
-            file: filename.to_string(),
-            name: name.clone(),
-            qualified_name: name,
-            kind: "constant".to_string(),
-            language: language.to_string(),
-            signature: sig.to_string(),
-            docstring: String::new(),
-            summary: String::new(),
-            decorators: Vec::new(),
-            keywords: Vec::new(),
-            parent: None,
-            line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
-            byte_offset: node.start_byte(),
-            byte_length: node.end_byte() - node.start_byte(),
-            content_hash: c_hash,
-        });
-    }
-
-    // Swift: property_declaration with let binding
-    if node.kind() == "property_declaration" {
-        let mut binding = None;
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "value_binding_pattern" {
-                binding = Some(child);
-                break;
+    let name = match node.kind() {
+        "assignment" => {
+            let left = node.child_by_field_name("left")?;
+            if left.kind() != "identifier" {
+                return None;
             }
+            node_text(left, source_bytes)
         }
-        let binding = binding?;
-        let mutability = binding.child_by_field_name("mutability")?;
-        if node_text(mutability, source_bytes) != "let" {
-            return None;
+        "preproc_def" | "const_item" | "static_item" => {
+            let name_node = node.child_by_field_name("name")?;
+            node_text(name_node, source_bytes)
         }
-        let pattern = node.child_by_field_name("name")?;
-        let name_node = pattern
-            .child_by_field_name("bound_identifier")
-            .or_else(|| {
-                let mut c = pattern.walk();
-                pattern
-                    .children(&mut c)
-                    .find(|ch| ch.kind() == "simple_identifier")
-            })?;
-        let name = node_text(name_node, source_bytes);
-        if !is_upper_case_name(&name) {
-            return None;
+        "property_declaration" => {
+            let binding = find_child_by_kind(node, "value_binding_pattern")?;
+            let mutability = binding.child_by_field_name("mutability")?;
+            if node_text(mutability, source_bytes) != "let" {
+                return None;
+            }
+            let pattern = node.child_by_field_name("name")?;
+            let name_node = pattern
+                .child_by_field_name("bound_identifier")
+                .or_else(|| find_child_by_kind(pattern, "simple_identifier"))?;
+            node_text(name_node, source_bytes)
         }
-        let sig = node_text(node, source_bytes);
-        let sig = if sig.len() > 100 { &sig[..100] } else { &sig };
-        let const_bytes = &source_bytes[node.start_byte()..node.end_byte()];
-        let c_hash = compute_content_hash(const_bytes);
-        return Some(Symbol {
-            id: make_symbol_id(filename, &name, "constant"),
-            file: filename.to_string(),
-            name: name.clone(),
-            qualified_name: name,
-            kind: "constant".to_string(),
-            language: language.to_string(),
-            signature: sig.to_string(),
-            docstring: String::new(),
-            summary: String::new(),
-            decorators: Vec::new(),
-            keywords: Vec::new(),
-            parent: None,
-            line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
-            byte_offset: node.start_byte(),
-            byte_length: node.end_byte() - node.start_byte(),
-            content_hash: c_hash,
-        });
+        _ => return None,
+    };
+
+    if !is_upper_case_name(&name) {
+        return None;
     }
 
-    None
+    let raw_sig = node_text(node, source_bytes);
+    let signature = truncate_chars(&raw_sig, MAX_CONSTANT_SIG_CHARS);
+    let const_bytes = &source_bytes[node.start_byte()..node.end_byte()];
+    let c_hash = compute_content_hash(const_bytes);
+
+    Some(Symbol {
+        id: make_symbol_id(filename, &name, "constant"),
+        file: filename.to_string(),
+        name: name.clone(),
+        qualified_name: name,
+        kind: "constant".to_string(),
+        language: language.to_string(),
+        signature,
+        docstring: String::new(),
+        summary: String::new(),
+        decorators: Vec::new(),
+        keywords: Vec::new(),
+        parent: None,
+        line: node.start_position().row + 1,
+        end_line: node.end_position().row + 1,
+        byte_offset: node.start_byte(),
+        byte_length: node.end_byte() - node.start_byte(),
+        content_hash: c_hash,
+    })
 }
 
 fn disambiguate_overloads(symbols: &mut [Symbol]) {
@@ -962,7 +725,7 @@ fn disambiguate_overloads(symbols: &mut [Symbol]) {
         *id_counts.entry(sym.id.clone()).or_insert(0) += 1;
     }
 
-    let duplicated: std::collections::HashSet<String> = id_counts
+    let duplicated: HashSet<String> = id_counts
         .into_iter()
         .filter(|&(_, count)| count > 1)
         .map(|(id, _)| id)
@@ -977,466 +740,17 @@ fn disambiguate_overloads(symbols: &mut [Symbol]) {
         if duplicated.contains(&sym.id) {
             let ordinal = ordinals.entry(sym.id.clone()).or_insert(0);
             *ordinal += 1;
-            sym.id = format!("{}~{}", sym.id, ordinal);
+            sym.id = format!("{}~{ordinal}", sym.id);
         }
     }
 }
 
-// Elixir extraction
-
-fn parse_elixir_symbols(source_bytes: &[u8], filename: &str) -> Vec<Symbol> {
-    let Some(tree) = parse_tree("elixir", source_bytes) else {
-        return Vec::new();
-    };
-    let mut symbols = Vec::new();
-    walk_elixir(tree.root_node(), source_bytes, filename, &mut symbols, None);
-    symbols
-}
-
-fn walk_elixir(
-    node: Node,
-    source_bytes: &[u8],
-    filename: &str,
-    symbols: &mut Vec<Symbol>,
-    parent: Option<&Symbol>,
-) {
-    // Only process `call` nodes (all Elixir definitions are macro calls)
-    if node.kind() == "call"
-        && let Some(first_child) = node.child(0)
-        && first_child.kind() == "identifier"
-    {
-        let macro_name = node_text(first_child, source_bytes);
-        match macro_name.as_str() {
-            "defmodule" => {
-                if let Some(sym) = extract_elixir_module(node, source_bytes, filename, parent) {
-                    symbols.push(sym.clone());
-                    if let Some(do_block) = find_child_by_kind(node, "do_block") {
-                        let mut cursor = do_block.walk();
-                        for child in do_block.children(&mut cursor) {
-                            walk_elixir(child, source_bytes, filename, symbols, Some(&sym));
-                        }
-                    }
-                }
-                return;
-            }
-            "def" | "defp" | "defmacro" | "defmacrop" | "defdelegate" | "defguard"
-            | "defguardp" => {
-                if let Some(sym) =
-                    extract_elixir_function(node, source_bytes, filename, parent, &macro_name)
-                {
-                    symbols.push(sym);
-                }
-                return;
-            }
-            "defstruct" | "defimpl" | "defprotocol" => {
-                if let Some(sym) =
-                    extract_elixir_type(node, source_bytes, filename, parent, &macro_name)
-                {
-                    let sym_clone = sym.clone();
-                    symbols.push(sym);
-                    if macro_name == "defimpl"
-                        && let Some(do_block) = find_child_by_kind(node, "do_block")
-                    {
-                        let mut cursor = do_block.walk();
-                        for child in do_block.children(&mut cursor) {
-                            walk_elixir(child, source_bytes, filename, symbols, Some(&sym_clone));
-                        }
-                    }
-                }
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    // Recurse into children for non-definition nodes
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_elixir(child, source_bytes, filename, symbols, parent);
-    }
-}
-
-fn extract_elixir_module(
-    node: Node,
-    source_bytes: &[u8],
-    filename: &str,
-    parent: Option<&Symbol>,
-) -> Option<Symbol> {
-    let args = find_child_by_kind(node, "arguments")?;
-    let alias = find_child_by_kind(args, "alias")?;
-    let name = node_text(alias, source_bytes);
-
-    let qualified_name = if let Some(p) = parent {
-        format!("{}.{}", p.qualified_name, name)
-    } else {
-        name.clone()
-    };
-
-    let signature = format!("defmodule {}", name);
-    let docstring = extract_elixir_docstring(node, source_bytes, "moduledoc")
-        .or_else(|| extract_elixir_docstring(node, source_bytes, "doc"))
-        .unwrap_or_default();
-
-    let c_hash = compute_content_hash(&source_bytes[node.start_byte()..node.end_byte()]);
-
-    Some(Symbol {
-        id: make_symbol_id(filename, &qualified_name, "class"),
-        file: filename.to_string(),
-        name,
-        qualified_name,
-        kind: "class".to_string(),
-        language: "elixir".to_string(),
-        signature,
-        docstring,
-        summary: String::new(),
-        decorators: Vec::new(),
-        keywords: Vec::new(),
-        parent: parent.map(|p| p.id.clone()),
-        line: node.start_position().row + 1,
-        end_line: node.end_position().row + 1,
-        byte_offset: node.start_byte(),
-        byte_length: node.end_byte() - node.start_byte(),
-        content_hash: c_hash,
-    })
-}
-
-fn extract_elixir_function(
-    node: Node,
-    source_bytes: &[u8],
-    filename: &str,
-    parent: Option<&Symbol>,
-    macro_name: &str,
-) -> Option<Symbol> {
-    let args = find_child_by_kind(node, "arguments")?;
-
-    // Name extraction: first arg is a call node (function head) or binary_operator (defguard)
-    let name = extract_elixir_def_name(args, source_bytes)?;
-
-    let (kind, qualified_name) = if let Some(p) = parent {
-        (
-            "method".to_string(),
-            format!("{}.{}", p.qualified_name, name),
-        )
-    } else {
-        ("function".to_string(), name.clone())
-    };
-
-    // Signature: macro_name + the arguments text (up to do block)
-    let args_text = node_text(args, source_bytes);
-    // Strip trailing do: ... or keyword list from inline defs
-    let sig_text = args_text.split(", do:").next().unwrap_or(&args_text);
-    let signature = format!("{} {}", macro_name, sig_text);
-
-    let docstring = extract_elixir_docstring(node, source_bytes, "doc").unwrap_or_default();
-    let c_hash = compute_content_hash(&source_bytes[node.start_byte()..node.end_byte()]);
-
-    Some(Symbol {
-        id: make_symbol_id(filename, &qualified_name, &kind),
-        file: filename.to_string(),
-        name,
-        qualified_name,
-        kind,
-        language: "elixir".to_string(),
-        signature,
-        docstring,
-        summary: String::new(),
-        decorators: Vec::new(),
-        keywords: Vec::new(),
-        parent: parent.map(|p| p.id.clone()),
-        line: node.start_position().row + 1,
-        end_line: node.end_position().row + 1,
-        byte_offset: node.start_byte(),
-        byte_length: node.end_byte() - node.start_byte(),
-        content_hash: c_hash,
-    })
-}
-
-fn extract_elixir_type(
-    node: Node,
-    source_bytes: &[u8],
-    filename: &str,
-    parent: Option<&Symbol>,
-    macro_name: &str,
-) -> Option<Symbol> {
-    let args = find_child_by_kind(node, "arguments")?;
-
-    let name = if macro_name == "defstruct" {
-        "defstruct".to_string()
-    } else {
-        // defimpl/defprotocol: first arg is an alias
-        find_child_by_kind(args, "alias")
-            .map(|a| node_text(a, source_bytes))
-            .unwrap_or_else(|| macro_name.to_string())
-    };
-
-    let qualified_name = if let Some(p) = parent {
-        format!("{}.{}", p.qualified_name, name)
-    } else {
-        name.clone()
-    };
-
-    let args_text = node_text(args, source_bytes);
-    let signature = format!("{} {}", macro_name, args_text);
-
-    let c_hash = compute_content_hash(&source_bytes[node.start_byte()..node.end_byte()]);
-
-    Some(Symbol {
-        id: make_symbol_id(filename, &qualified_name, "type"),
-        file: filename.to_string(),
-        name,
-        qualified_name,
-        kind: "type".to_string(),
-        language: "elixir".to_string(),
-        signature,
-        docstring: String::new(),
-        summary: String::new(),
-        decorators: Vec::new(),
-        keywords: Vec::new(),
-        parent: parent.map(|p| p.id.clone()),
-        line: node.start_position().row + 1,
-        end_line: node.end_position().row + 1,
-        byte_offset: node.start_byte(),
-        byte_length: node.end_byte() - node.start_byte(),
-        content_hash: c_hash,
-    })
-}
-
-fn extract_elixir_def_name(args: Node, source_bytes: &[u8]) -> Option<String> {
-    let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
-        match child.kind() {
-            // def create_user(attrs) — the function head is a call node
-            "call" => {
-                if let Some(id) = child.child(0)
-                    && id.kind() == "identifier"
-                {
-                    return Some(node_text(id, source_bytes));
-                }
-            }
-            // def to_string(account), do: ... — identifier directly
-            "identifier" => return Some(node_text(child, source_bytes)),
-            // defguard is_admin(user) when ... — binary_operator wrapping a call
-            "binary_operator" => {
-                if let Some(call) = find_child_by_kind(child, "call")
-                    && let Some(id) = call.child(0)
-                    && id.kind() == "identifier"
-                {
-                    return Some(node_text(id, source_bytes));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Look for @doc or @moduledoc attribute preceding this node in the do_block.
-fn extract_elixir_docstring(node: Node, source_bytes: &[u8], attr_name: &str) -> Option<String> {
-    // For modules, look inside the do_block for @moduledoc
-    if attr_name == "moduledoc" {
-        let do_block = find_child_by_kind(node, "do_block")?;
-        let mut cursor = do_block.walk();
-        for child in do_block.children(&mut cursor) {
-            if child.kind() == "unary_operator"
-                && let Some(doc) = try_extract_elixir_attr(child, source_bytes, attr_name)
-            {
-                return Some(doc);
-            }
-        }
-        return None;
-    }
-
-    // For functions, look at preceding siblings for @doc
-    let mut prev = node.prev_named_sibling();
-    while let Some(p) = prev {
-        if p.kind() == "unary_operator" {
-            if let Some(doc) = try_extract_elixir_attr(p, source_bytes, attr_name) {
-                return Some(doc);
-            }
-            break; // Only check the immediately preceding attribute
-        }
-        if p.kind() != "comment" {
-            break;
-        }
-        prev = p.prev_named_sibling();
-    }
-    None
-}
-
-fn try_extract_elixir_attr(node: Node, source_bytes: &[u8], attr_name: &str) -> Option<String> {
-    // unary_operator -> call -> identifier (should match attr_name)
-    let call = find_child_by_kind(node, "call")?;
-    let id = call.child(0)?;
-    if id.kind() != "identifier" || node_text(id, source_bytes) != attr_name {
-        return None;
-    }
-
-    let args = find_child_by_kind(call, "arguments")?;
-    let string_node = find_child_by_kind(args, "string")?;
-
-    // Find quoted_content inside the string
-    if let Some(content) = find_child_by_kind(string_node, "quoted_content") {
-        return Some(node_text(content, source_bytes));
-    }
-
-    // Fallback: strip triple quotes from the string text
-    let text = node_text(string_node, source_bytes);
-    Some(strip_quotes(&text))
-}
-
-fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+pub(crate) fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
     node.children(&mut cursor).find(|c| c.kind() == kind)
 }
 
-// Erlang extraction
-
-fn parse_erlang_symbols(source_bytes: &[u8], filename: &str) -> Vec<Symbol> {
-    let Some(spec) = LANGUAGE_REGISTRY.get("erlang") else {
-        return Vec::new();
-    };
-    let Some(tree) = parse_tree("erlang", source_bytes) else {
-        return Vec::new();
-    };
-
-    // First pass: extract module name from module_attribute
-    let mut module_name = None;
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        if child.kind() == "module_attribute"
-            && let Some(atom) = find_child_by_kind(child, "atom")
-        {
-            module_name = Some(node_text(atom, source_bytes));
-        }
-    }
-
-    // Second pass: extract symbols using standard spec-based walk
-    let mut symbols = Vec::new();
-    walk_tree(
-        root,
-        spec,
-        source_bytes,
-        filename,
-        "erlang",
-        &mut symbols,
-        None,
-        &[],
-        0,
-    );
-
-    // Qualify function names with module name
-    if let Some(ref module) = module_name {
-        for sym in &mut symbols {
-            if sym.kind == "function" {
-                sym.qualified_name = format!("{}.{}", module, sym.name);
-                sym.id = make_symbol_id(filename, &sym.qualified_name, &sym.kind);
-            }
-        }
-    }
-
-    symbols
-}
-
-// C++ helpers
-
-fn nearest_cpp_template_wrapper(node: Node) -> Option<Node> {
-    let mut current = node;
-    let mut wrapper = None;
-    while let Some(parent) = current.parent() {
-        if parent.kind() == "template_declaration" {
-            wrapper = Some(parent);
-            current = parent;
-        } else {
-            break;
-        }
-    }
-    wrapper
-}
-
-fn is_cpp_type_container(node: Node) -> bool {
-    matches!(
-        node.kind(),
-        "class_specifier" | "struct_specifier" | "union_specifier"
-    )
-}
-
-fn is_cpp_function_declaration(node: Node) -> bool {
-    if node.kind() != "declaration" && node.kind() != "field_declaration" {
-        return true;
-    }
-    if let Some(declarator) = node.child_by_field_name("declarator") {
-        has_function_declarator(declarator)
-    } else {
-        false
-    }
-}
-
-fn has_function_declarator(node: Node) -> bool {
-    if node.kind() == "function_declarator" || node.kind() == "abstract_function_declarator" {
-        return true;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.is_named() && has_function_declarator(child) {
-            return true;
-        }
-    }
-    false
-}
-
-fn extract_cpp_namespace_name(node: Node, source_bytes: &[u8]) -> Option<String> {
-    if let Some(name_node) = node.child_by_field_name("name") {
-        let name = node_text(name_node, source_bytes);
-        if !name.is_empty() {
-            return Some(name);
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "namespace_identifier" || child.kind() == "identifier" {
-            let name = node_text(child, source_bytes);
-            if !name.is_empty() {
-                return Some(name);
-            }
-        }
-    }
-    None
-}
-
-fn looks_like_cpp_header(source_bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(source_bytes);
-    let cpp_markers = [
-        "namespace ",
-        "class ",
-        "template<",
-        "template <",
-        "constexpr",
-        "noexcept",
-        "[[",
-        "std::",
-        "using ",
-        "::",
-        "public:",
-        "private:",
-        "protected:",
-        "operator",
-        "typename",
-    ];
-    cpp_markers.iter().any(|marker| text.contains(marker))
-}
-
-fn count_error_nodes(node: Node) -> usize {
-    let mut count = if node.kind() == "ERROR" { 1 } else { 0 };
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        count += count_error_nodes(child);
-    }
-    count
-}
-
-/// Helper to extract text from a node
-fn node_text(node: Node, source_bytes: &[u8]) -> String {
+pub(crate) fn node_text(node: Node<'_>, source_bytes: &[u8]) -> String {
     String::from_utf8_lossy(&source_bytes[node.start_byte()..node.end_byte()])
         .trim()
         .to_string()
@@ -1447,141 +761,172 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_elixir_module_with_functions() {
+    fn test_tsx_component_extraction() {
         let code = r#"
-defmodule MyApp.Accounts do
-  @doc """
-  Creates a user.
-  """
-  def create_user(attrs \\ %{}) do
-    Repo.insert(attrs)
-  end
+import React from "react";
 
-  defp validate(changeset) do
-    changeset
-  end
-end
+export function Button({ label }: { label: string }) {
+    return <button className="btn">{label}</button>;
+}
+
+export const Badge = ({ text }: { text: string }) => <span>{text}</span>;
 "#;
-        let symbols = parse_file(code, "lib/accounts.ex", "elixir");
-
-        let module = symbols.iter().find(|s| s.kind == "class").unwrap();
-        assert_eq!(module.name, "MyApp.Accounts");
-        assert_eq!(module.signature, "defmodule MyApp.Accounts");
-
-        let create = symbols.iter().find(|s| s.name == "create_user").unwrap();
-        assert_eq!(create.kind, "method");
-        assert_eq!(create.qualified_name, "MyApp.Accounts.create_user");
-        assert!(create.signature.starts_with("def create_user"));
-        assert!(create.docstring.contains("Creates a user."));
-
-        let validate = symbols.iter().find(|s| s.name == "validate").unwrap();
-        assert_eq!(validate.kind, "method");
-        assert_eq!(validate.qualified_name, "MyApp.Accounts.validate");
-        assert!(validate.signature.starts_with("defp validate"));
+        let parsed = parse_file(code, "src/Button.tsx", "tsx");
+        assert!(
+            parsed
+                .symbols
+                .iter()
+                .any(|s| s.name == "Button" && s.language == "typescript"),
+            "expected Button component, got {:?}",
+            parsed.symbols
+        );
+        assert!(parsed.symbols.iter().any(|s| s.name == "Badge"));
+        assert!(parsed.imports.iter().any(|i| i.target == "react"));
+        assert!(parsed.imports_text.contains("import React"));
     }
 
     #[test]
-    fn test_elixir_defstruct_and_defimpl() {
+    fn test_utf8_constant_truncation_no_panic() {
+        let code = format!("GREETING = \"{}\"\n", "こんにちは世界".repeat(20));
+        let parsed = parse_file(&code, "const.py", "python");
+        let sym = parsed
+            .symbols
+            .iter()
+            .find(|s| s.name == "GREETING")
+            .unwrap();
+        assert_eq!(sym.signature.chars().count(), MAX_CONSTANT_SIG_CHARS);
+    }
+
+    #[test]
+    fn test_all_14_languages_extract_symbols() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "app.py",
+                "python",
+                "import os\ndef greet(name):\n    \"\"\"Say hi.\"\"\"\n    return os.path.join(name)\n",
+                "greet",
+            ),
+            (
+                "app.js",
+                "javascript",
+                "import { foo } from './bar';\nfunction hello() { return foo(); }\n",
+                "hello",
+            ),
+            (
+                "app.ts",
+                "typescript",
+                "interface User { id: number; }\nfunction getUser(): User { return { id: 1 }; }\n",
+                "getUser",
+            ),
+            (
+                "main.go",
+                "go",
+                "package main\nimport \"fmt\"\nfunc Run() { fmt.Println(\"hi\") }\n",
+                "Run",
+            ),
+            (
+                "lib.rs",
+                "rust",
+                "use std::io;\n/// Runs app.\npub struct App;\nimpl App { pub fn run(&self) { helper(); } }\nfn helper() {}\n",
+                "run",
+            ),
+            (
+                "App.java",
+                "java",
+                "import java.util.List;\nclass App { void run() {} }\n",
+                "App",
+            ),
+            (
+                "app.php",
+                "php",
+                "<?php\nfunction hello() { return 1; }\n",
+                "hello",
+            ),
+            (
+                "app.dart",
+                "dart",
+                "import 'dart:core';\nvoid greet() {}\n",
+                "greet",
+            ),
+            (
+                "App.cs",
+                "csharp",
+                "using System;\nclass App { void Run() {} }\n",
+                "App",
+            ),
+            (
+                "main.c",
+                "c",
+                "#include <stdio.h>\nint add(int a, int b) { return a + b; }\n",
+                "add",
+            ),
+            (
+                "main.cpp",
+                "cpp",
+                "#include <vector>\nnamespace demo { class Widget { public: void draw() {} }; }\n",
+                "Widget",
+            ),
+            (
+                "App.swift",
+                "swift",
+                "import Foundation\nfunc greet() {}\n",
+                "greet",
+            ),
+            (
+                "app.ex",
+                "elixir",
+                "defmodule Demo do\n  def run(x), do: x\nend\n",
+                "run",
+            ),
+            (
+                "app.erl",
+                "erlang",
+                "-module(demo).\nstart() -> ok.\n",
+                "start",
+            ),
+        ];
+
+        for (file, lang, src, expected) in cases {
+            let parsed = parse_file(src, file, lang);
+            assert!(
+                parsed.symbols.iter().any(|s| s.name == *expected),
+                "language {lang} ({file}) did not extract `{expected}`; got {:?}",
+                parsed.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn test_rust_imports_and_calls_graph() {
         let code = r#"
-defmodule User do
-  defstruct [:name, :email]
+use crate::storage::{IndexStore, RepoMeta};
 
-  defimpl String.Chars, for: __MODULE__ do
-    def to_string(user), do: user.name
-  end
-end
+pub fn run() {
+    helper_call();
+}
+
+fn helper_call() {}
 "#;
-        let symbols = parse_file(code, "lib/user.ex", "elixir");
-
+        let parsed = parse_file(code, "src/lib.rs", "rust");
         assert!(
-            symbols
+            parsed
+                .imports
                 .iter()
-                .any(|s| s.kind == "type" && s.name == "defstruct")
+                .any(|i| i.target == "crate::storage::IndexStore")
         );
         assert!(
-            symbols
+            parsed
+                .imports
                 .iter()
-                .any(|s| s.kind == "type" && s.name == "String.Chars")
+                .any(|i| i.target == "crate::storage::RepoMeta")
         );
         assert!(
-            symbols
+            parsed
+                .references
                 .iter()
-                .any(|s| s.kind == "method" && s.name == "to_string")
+                .any(|r| r.target_name == "helper_call"
+                    && r.caller_symbol_id.as_deref() == Some("src/lib.rs::run#function"))
         );
-    }
-
-    #[test]
-    fn test_elixir_defmacro_defdelegate_defguard() {
-        let code = r#"
-defmodule MyApp do
-  defmacro __using__(opts) do
-    quote do: use(MyApp.Base)
-  end
-
-  defdelegate count(list), to: Enum
-
-  defguard is_admin(user) when user.role == :admin
-end
-"#;
-        let symbols = parse_file(code, "lib/my_app.ex", "elixir");
-
-        let mac = symbols.iter().find(|s| s.name == "__using__").unwrap();
-        assert_eq!(mac.kind, "method");
-
-        let deleg = symbols.iter().find(|s| s.name == "count").unwrap();
-        assert_eq!(deleg.kind, "method");
-
-        let guard = symbols.iter().find(|s| s.name == "is_admin").unwrap();
-        assert_eq!(guard.kind, "method");
-    }
-
-    #[test]
-    fn test_elixir_moduledoc() {
-        let code = r#"
-defmodule MyApp.Accounts do
-  @moduledoc """
-  Handles accounts.
-  """
-end
-"#;
-        let symbols = parse_file(code, "lib/accounts.ex", "elixir");
-        let module = symbols.iter().find(|s| s.kind == "class").unwrap();
-        assert!(module.docstring.contains("Handles accounts."));
-    }
-
-    #[test]
-    fn test_erlang_functions_and_types() {
-        let code = r#"
--module(my_server).
--export([start_link/1, init/1]).
-
--type state() :: #{count => integer()}.
-
--record(config, {port, host}).
-
-%% Starts the server.
-start_link(Args) ->
-    gen_server:start_link(?MODULE, Args, []).
-
-init(Args) ->
-    {ok, #config{port=8080}}.
-"#;
-        let symbols = parse_file(code, "src/my_server.erl", "erlang");
-
-        let start_link = symbols.iter().find(|s| s.name == "start_link").unwrap();
-        assert_eq!(start_link.kind, "function");
-        assert_eq!(start_link.qualified_name, "my_server.start_link");
-        assert!(start_link.docstring.contains("Starts the server."));
-
-        let init = symbols.iter().find(|s| s.name == "init").unwrap();
-        assert_eq!(init.kind, "function");
-        assert_eq!(init.qualified_name, "my_server.init");
-
-        let state_type = symbols.iter().find(|s| s.name == "state").unwrap();
-        assert_eq!(state_type.kind, "type");
-
-        let record = symbols.iter().find(|s| s.name == "config").unwrap();
-        assert_eq!(record.kind, "type");
     }
 
     #[test]

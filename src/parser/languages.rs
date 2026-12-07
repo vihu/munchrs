@@ -1,30 +1,26 @@
-use std::{collections::HashMap, sync::LazyLock};
+//! Language specifications and file extension mappings for tree-sitter parsing.
 
-/// Specification for extracting symbols from a language's AST.
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::LazyLock;
+
+/// Declarative AST extraction specification for a supported language.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct LanguageSpec {
-    /// tree-sitter language name
+    /// Tree-sitter grammar key used by the parser factory.
     pub ts_language: &'static str,
-    /// Node types that represent extractable symbols: node_type -> symbol kind
+    /// Node kinds that represent extractable symbols (`node_kind -> kind`).
     pub symbol_node_types: HashMap<&'static str, &'static str>,
-    /// How to extract the symbol name: node_type -> child field name
+    /// Child field name holding the symbol name (`node_kind -> field`).
     pub name_fields: HashMap<&'static str, &'static str>,
-    /// How to extract parameters: node_type -> child field name
-    pub param_fields: HashMap<&'static str, &'static str>,
-    /// Return type extraction: node_type -> child field name
-    pub return_type_fields: HashMap<&'static str, &'static str>,
-    /// Docstring extraction strategy
+    /// Docstring extraction strategy (`next_sibling_string`, `preceding_comment`,
+    /// or `elixir_attribute`).
     pub docstring_strategy: &'static str,
-    /// Decorator/attribute node type (if any)
+    /// Optional decorator or attribute node kind.
     pub decorator_node_type: Option<&'static str>,
-    /// Node types that indicate nesting (methods inside classes)
-    pub container_node_types: Vec<&'static str>,
-    /// Node types for constants
+    /// Node kinds eligible for top-level constant extraction.
     pub constant_patterns: Vec<&'static str>,
-    /// Node types for type definitions
-    pub type_patterns: Vec<&'static str>,
-    /// If true, decorators are direct children (e.g. C#)
+    /// Whether decorators appear as direct children rather than preceding siblings.
     pub decorator_from_children: bool,
 }
 
@@ -43,13 +39,9 @@ fn python_spec() -> LanguageSpec {
             ("function_definition", "name"),
             ("class_definition", "name"),
         ]),
-        param_fields: hm(&[("function_definition", "parameters")]),
-        return_type_fields: hm(&[("function_definition", "return_type")]),
         docstring_strategy: "next_sibling_string",
         decorator_node_type: Some("decorator"),
-        container_node_types: vec!["class_definition"],
         constant_patterns: vec!["assignment"],
-        type_patterns: vec!["type_alias_statement"],
         decorator_from_children: false,
     }
 }
@@ -67,25 +59,18 @@ fn javascript_spec() -> LanguageSpec {
             ("function_declaration", "name"),
             ("class_declaration", "name"),
             ("method_definition", "name"),
+            ("generator_function_declaration", "name"),
         ]),
-        param_fields: hm(&[
-            ("function_declaration", "parameters"),
-            ("method_definition", "parameters"),
-            ("arrow_function", "parameters"),
-        ]),
-        return_type_fields: HashMap::new(),
         docstring_strategy: "preceding_comment",
         decorator_node_type: None,
-        container_node_types: vec!["class_declaration", "class"],
         constant_patterns: vec!["lexical_declaration"],
-        type_patterns: vec![],
         decorator_from_children: false,
     }
 }
 
-fn typescript_spec() -> LanguageSpec {
+fn typescript_spec(ts_language: &'static str) -> LanguageSpec {
     LanguageSpec {
-        ts_language: "typescript",
+        ts_language,
         symbol_node_types: hm(&[
             ("function_declaration", "function"),
             ("class_declaration", "class"),
@@ -102,25 +87,9 @@ fn typescript_spec() -> LanguageSpec {
             ("type_alias_declaration", "name"),
             ("enum_declaration", "name"),
         ]),
-        param_fields: hm(&[
-            ("function_declaration", "parameters"),
-            ("method_definition", "parameters"),
-            ("arrow_function", "parameters"),
-        ]),
-        return_type_fields: hm(&[
-            ("function_declaration", "return_type"),
-            ("method_definition", "return_type"),
-            ("arrow_function", "return_type"),
-        ]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: Some("decorator"),
-        container_node_types: vec!["class_declaration", "class"],
         constant_patterns: vec!["lexical_declaration"],
-        type_patterns: vec![
-            "interface_declaration",
-            "type_alias_declaration",
-            "enum_declaration",
-        ],
         decorator_from_children: false,
     }
 }
@@ -138,19 +107,9 @@ fn go_spec() -> LanguageSpec {
             ("method_declaration", "name"),
             ("type_declaration", "name"),
         ]),
-        param_fields: hm(&[
-            ("function_declaration", "parameters"),
-            ("method_declaration", "parameters"),
-        ]),
-        return_type_fields: hm(&[
-            ("function_declaration", "result"),
-            ("method_declaration", "result"),
-        ]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: None,
-        container_node_types: vec![],
         constant_patterns: vec!["const_declaration"],
-        type_patterns: vec!["type_declaration"],
         decorator_from_children: false,
     }
 }
@@ -173,13 +132,9 @@ fn rust_spec() -> LanguageSpec {
             ("trait_item", "name"),
             ("type_item", "name"),
         ]),
-        param_fields: hm(&[("function_item", "parameters")]),
-        return_type_fields: hm(&[("function_item", "return_type")]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: Some("attribute_item"),
-        container_node_types: vec!["impl_item", "trait_item"],
         constant_patterns: vec!["const_item", "static_item"],
-        type_patterns: vec!["struct_item", "enum_item", "trait_item", "type_item"],
         decorator_from_children: false,
     }
 }
@@ -201,20 +156,9 @@ fn java_spec() -> LanguageSpec {
             ("interface_declaration", "name"),
             ("enum_declaration", "name"),
         ]),
-        param_fields: hm(&[
-            ("method_declaration", "parameters"),
-            ("constructor_declaration", "parameters"),
-        ]),
-        return_type_fields: hm(&[("method_declaration", "type")]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: Some("marker_annotation"),
-        container_node_types: vec![
-            "class_declaration",
-            "interface_declaration",
-            "enum_declaration",
-        ],
         constant_patterns: vec!["field_declaration"],
-        type_patterns: vec!["interface_declaration", "enum_declaration"],
         decorator_from_children: false,
     }
 }
@@ -238,27 +182,9 @@ fn php_spec() -> LanguageSpec {
             ("trait_declaration", "name"),
             ("enum_declaration", "name"),
         ]),
-        param_fields: hm(&[
-            ("function_definition", "parameters"),
-            ("method_declaration", "parameters"),
-        ]),
-        return_type_fields: hm(&[
-            ("function_definition", "return_type"),
-            ("method_declaration", "return_type"),
-        ]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: Some("attribute"),
-        container_node_types: vec![
-            "class_declaration",
-            "trait_declaration",
-            "interface_declaration",
-        ],
         constant_patterns: vec!["const_declaration"],
-        type_patterns: vec![
-            "interface_declaration",
-            "trait_declaration",
-            "enum_declaration",
-        ],
         decorator_from_children: false,
     }
 }
@@ -281,17 +207,9 @@ fn dart_spec() -> LanguageSpec {
             ("enum_declaration", "name"),
             ("extension_declaration", "name"),
         ]),
-        param_fields: hm(&[("function_signature", "parameters")]),
-        return_type_fields: HashMap::new(),
         docstring_strategy: "preceding_comment",
         decorator_node_type: Some("annotation"),
-        container_node_types: vec![
-            "class_definition",
-            "mixin_declaration",
-            "extension_declaration",
-        ],
         constant_patterns: vec![],
-        type_patterns: vec!["type_alias", "enum_declaration"],
         decorator_from_children: false,
     }
 }
@@ -319,28 +237,9 @@ fn csharp_spec() -> LanguageSpec {
             ("method_declaration", "name"),
             ("constructor_declaration", "name"),
         ]),
-        param_fields: hm(&[
-            ("method_declaration", "parameters"),
-            ("constructor_declaration", "parameters"),
-            ("delegate_declaration", "parameters"),
-        ]),
-        return_type_fields: hm(&[("method_declaration", "returns")]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: Some("attribute_list"),
-        container_node_types: vec![
-            "class_declaration",
-            "struct_declaration",
-            "record_declaration",
-            "interface_declaration",
-        ],
         constant_patterns: vec![],
-        type_patterns: vec![
-            "interface_declaration",
-            "enum_declaration",
-            "struct_declaration",
-            "delegate_declaration",
-            "record_declaration",
-        ],
         decorator_from_children: true,
     }
 }
@@ -362,18 +261,9 @@ fn c_spec() -> LanguageSpec {
             ("union_specifier", "name"),
             ("type_definition", "declarator"),
         ]),
-        param_fields: hm(&[("function_definition", "declarator")]),
-        return_type_fields: hm(&[("function_definition", "type")]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: None,
-        container_node_types: vec![],
         constant_patterns: vec!["preproc_def"],
-        type_patterns: vec![
-            "type_definition",
-            "enum_specifier",
-            "struct_specifier",
-            "union_specifier",
-        ],
         decorator_from_children: false,
     }
 }
@@ -393,13 +283,9 @@ fn swift_spec() -> LanguageSpec {
             ("protocol_declaration", "name"),
             ("init_declaration", "name"),
         ]),
-        param_fields: HashMap::new(),
-        return_type_fields: HashMap::new(),
         docstring_strategy: "preceding_comment",
         decorator_node_type: None,
-        container_node_types: vec!["class_declaration", "protocol_declaration"],
         constant_patterns: vec!["property_declaration"],
-        type_patterns: vec!["protocol_declaration"],
         decorator_from_children: false,
     }
 }
@@ -429,28 +315,9 @@ fn cpp_spec() -> LanguageSpec {
             ("declaration", "declarator"),
             ("field_declaration", "declarator"),
         ]),
-        param_fields: hm(&[
-            ("function_definition", "declarator"),
-            ("declaration", "declarator"),
-            ("field_declaration", "declarator"),
-        ]),
-        return_type_fields: hm(&[
-            ("function_definition", "type"),
-            ("declaration", "type"),
-            ("field_declaration", "type"),
-        ]),
         docstring_strategy: "preceding_comment",
         decorator_node_type: None,
-        container_node_types: vec!["class_specifier", "struct_specifier", "union_specifier"],
         constant_patterns: vec!["preproc_def"],
-        type_patterns: vec![
-            "class_specifier",
-            "struct_specifier",
-            "union_specifier",
-            "enum_specifier",
-            "type_definition",
-            "alias_declaration",
-        ],
         decorator_from_children: false,
     }
 }
@@ -464,14 +331,10 @@ fn erlang_spec() -> LanguageSpec {
             ("opaque", "type"),
             ("record_decl", "type"),
         ]),
-        name_fields: HashMap::new(), // Custom extraction in extractor.rs
-        param_fields: HashMap::new(),
-        return_type_fields: HashMap::new(),
+        name_fields: HashMap::new(),
         docstring_strategy: "preceding_comment",
         decorator_node_type: None,
-        container_node_types: vec![],
         constant_patterns: vec![],
-        type_patterns: vec!["type_alias", "opaque", "record_decl"],
         decorator_from_children: false,
     }
 }
@@ -479,28 +342,28 @@ fn erlang_spec() -> LanguageSpec {
 fn elixir_stub_spec() -> LanguageSpec {
     LanguageSpec {
         ts_language: "elixir",
-        symbol_node_types: HashMap::new(), // Custom walk handles extraction
+        symbol_node_types: HashMap::new(),
         name_fields: HashMap::new(),
-        param_fields: HashMap::new(),
-        return_type_fields: HashMap::new(),
         docstring_strategy: "elixir_attribute",
         decorator_node_type: None,
-        container_node_types: vec![],
         constant_patterns: vec![],
-        type_patterns: vec![],
         decorator_from_children: false,
     }
 }
 
-/// File extension to language mapping.
+/// Lowercase file extension to canonical language mapping.
 pub static LANGUAGE_EXTENSIONS: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| {
         HashMap::from([
             (".py", "python"),
             (".js", "javascript"),
             (".jsx", "javascript"),
+            (".mjs", "javascript"),
+            (".cjs", "javascript"),
             (".ts", "typescript"),
-            (".tsx", "typescript"),
+            (".mts", "typescript"),
+            (".cts", "typescript"),
+            (".tsx", "tsx"),
             (".go", "go"),
             (".rs", "rust"),
             (".java", "java"),
@@ -523,12 +386,13 @@ pub static LANGUAGE_EXTENSIONS: LazyLock<HashMap<&'static str, &'static str>> =
         ])
     });
 
-/// Language registry mapping language names to their specs.
+/// Registry mapping canonical language keys to their extraction specs.
 pub static LANGUAGE_REGISTRY: LazyLock<HashMap<&'static str, LanguageSpec>> = LazyLock::new(|| {
     HashMap::from([
         ("python", python_spec()),
         ("javascript", javascript_spec()),
-        ("typescript", typescript_spec()),
+        ("typescript", typescript_spec("typescript")),
+        ("tsx", typescript_spec("tsx")),
         ("go", go_spec()),
         ("rust", rust_spec()),
         ("java", java_spec()),
@@ -542,3 +406,32 @@ pub static LANGUAGE_REGISTRY: LazyLock<HashMap<&'static str, LanguageSpec>> = La
         ("elixir", elixir_stub_spec()),
     ])
 });
+
+/// Resolves the canonical language name for a file path, case-insensitively.
+pub fn language_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    let dotted = format!(".{ext}");
+    LANGUAGE_EXTENSIONS.get(dotted.as_str()).copied()
+}
+
+/// Normalizes a grammar key to its display language label (`tsx` -> `typescript`).
+pub fn display_language(language: &str) -> &'static str {
+    match language {
+        "tsx" => "typescript",
+        "python" => "python",
+        "javascript" => "javascript",
+        "typescript" => "typescript",
+        "go" => "go",
+        "rust" => "rust",
+        "java" => "java",
+        "php" => "php",
+        "dart" => "dart",
+        "csharp" => "csharp",
+        "c" => "c",
+        "cpp" => "cpp",
+        "swift" => "swift",
+        "elixir" => "elixir",
+        "erlang" => "erlang",
+        _ => "unknown",
+    }
+}

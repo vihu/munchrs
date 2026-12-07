@@ -1,92 +1,124 @@
-use crate::{
-    parser::{LANGUAGE_EXTENSIONS, parse_file},
-    security::{
-        DEFAULT_MAX_FILE_SIZE, get_max_index_files, is_binary_file, is_secret_file,
-        is_symlink_escape, validate_path,
-    },
-    storage::IndexStore,
-    storage::index_store::{file_hash, get_git_head},
-};
-use std::{
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-};
+//! Local directory discovery and full/incremental repository indexing.
 
-/// File patterns to skip.
-const SKIP_PATTERNS: &[&str] = &[
-    "node_modules/",
-    "vendor/",
-    "venv/",
-    ".venv/",
-    "__pycache__/",
-    "dist/",
-    "build/",
-    ".git/",
-    ".tox/",
-    ".mypy_cache/",
-    "target/",
-    ".gradle/",
-    "test_data/",
-    "testdata/",
-    "fixtures/",
-    "snapshots/",
-    "migrations/",
+use crate::error::{Error, Result};
+use crate::format::{OutputFormat, render_structured};
+use crate::parser::{display_language, language_for_path, parse_file};
+use crate::security::{
+    DEFAULT_MAX_FILE_SIZE, get_max_index_files, is_binary_file, is_secret_file, is_symlink_escape,
+    validate_path,
+};
+use crate::storage::{FilePayload, IndexStore, file_hash, get_git_head};
+use crate::summarizer::summarize_symbols;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Directory component names skipped unconditionally during discovery.
+const SKIP_DIR_NAMES: &[&str] = &[
+    "node_modules",
+    "vendor",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".git",
+    ".tox",
+    ".mypy_cache",
+    "target",
+    ".gradle",
+    "test_data",
+    "testdata",
+    "fixtures",
+    "snapshots",
+    "generated",
+];
+
+/// File suffix or exact-name patterns skipped during discovery.
+const SKIP_FILE_SUFFIXES: &[&str] = &[
     ".min.js",
     ".min.ts",
     ".bundle.js",
     "package-lock.json",
     "yarn.lock",
     "go.sum",
-    "generated/",
-    "proto/",
+    "Cargo.lock",
 ];
 
-fn should_skip_file(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    SKIP_PATTERNS.iter().any(|p| normalized.contains(p))
+/// Options controlling directory indexing behavior.
+#[derive(Debug, Clone, Default)]
+pub struct IndexOptions {
+    /// Additional gitignore-style patterns to exclude.
+    pub extra_ignore_patterns: Vec<String>,
+    /// Whether to follow symbolic links within the root.
+    pub follow_symlinks: bool,
+    /// Rebuild the entire index instead of updating incrementally.
+    pub full_rebuild: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct IndexSummary {
+    repo: String,
+    path: String,
+    mode: String,
+    files: usize,
+    symbols: usize,
+    changed: usize,
+    added: usize,
+    deleted: usize,
+    no_symbols_files: usize,
+    languages: BTreeMap<String, usize>,
+    skipped: BTreeMap<String, usize>,
+}
+
+/// Returns `true` if `rel_path` matches a skipped directory component or
+/// generated file suffix.
+pub fn should_skip_path(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').collect();
+
+    // Check directory components only (all segments except the file name).
+    if segments.len() > 1
+        && segments[..segments.len() - 1]
+            .iter()
+            .any(|seg| SKIP_DIR_NAMES.contains(seg))
+    {
+        return true;
+    }
+
+    let file_name = segments.last().copied().unwrap_or("");
+    SKIP_FILE_SUFFIXES
+        .iter()
+        .any(|suffix| file_name.ends_with(suffix))
+}
+
+/// Discovers indexable source files inside `folder_path`, honoring `.gitignore`,
+/// security filters, and file caps.
 pub fn discover_local_files(
     folder_path: &Path,
     max_files: Option<usize>,
     max_size: u64,
-    extra_ignore_patterns: Option<&[String]>,
+    extra_ignore_patterns: &[String],
     follow_symlinks: bool,
-) -> (Vec<PathBuf>, Vec<String>, HashMap<String, usize>) {
+) -> (Vec<PathBuf>, BTreeMap<String, usize>) {
     let max_files = get_max_index_files(max_files);
     let mut files = Vec::new();
-    let warnings = Vec::new();
-    let root = match folder_path.canonicalize() {
-        Ok(r) => r,
-        Err(_) => folder_path.to_path_buf(),
-    };
+    let root = folder_path
+        .canonicalize()
+        .unwrap_or_else(|_| folder_path.to_path_buf());
 
-    let mut skip_counts: HashMap<String, usize> = HashMap::new();
-    for key in &[
-        "symlink",
-        "symlink_escape",
-        "path_traversal",
-        "skip_pattern",
-        "extra_ignore",
-        "secret",
-        "wrong_extension",
-        "too_large",
-        "unreadable",
-        "binary",
-        "file_limit",
-    ] {
-        skip_counts.insert(key.to_string(), 0);
-    }
+    let mut skip_counts: BTreeMap<String, usize> = BTreeMap::new();
 
-    // Build extra ignore matcher
-    let extra_gitignore = extra_ignore_patterns.and_then(|patterns| {
+    let extra_gitignore = if extra_ignore_patterns.is_empty() {
+        None
+    } else {
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
-        for p in patterns {
-            builder.add_line(None, p).ok();
+        for pattern in extra_ignore_patterns {
+            let _ = builder.add_line(None, pattern);
         }
         builder.build().ok()
-    });
+    };
 
     let walker = ignore::WalkBuilder::new(&root)
         .follow_links(follow_symlinks)
@@ -94,7 +126,7 @@ pub fn discover_local_files(
         .ignore(false)
         .require_git(false)
         .build()
-        .filter_map(|e| e.ok());
+        .filter_map(std::result::Result::ok);
 
     for entry in walker {
         let file_path = entry.path().to_path_buf();
@@ -102,42 +134,31 @@ pub fn discover_local_files(
             continue;
         }
 
-        // Symlink protection
-        if !follow_symlinks
-            && file_path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-        {
-            *skip_counts.get_mut("symlink").unwrap() += 1;
-            continue;
-        }
-        if file_path
+        let is_symlink = file_path
             .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-            && is_symlink_escape(&root, &file_path)
-        {
-            *skip_counts.get_mut("symlink_escape").unwrap() += 1;
+            .is_ok_and(|m| m.file_type().is_symlink());
+
+        if !follow_symlinks && is_symlink {
+            *skip_counts.entry("symlink".into()).or_insert(0) += 1;
             continue;
         }
-
-        // Path traversal check
+        if is_symlink && is_symlink_escape(&root, &file_path) {
+            *skip_counts.entry("symlink_escape".into()).or_insert(0) += 1;
+            continue;
+        }
         if !validate_path(&root, &file_path) {
-            *skip_counts.get_mut("path_traversal").unwrap() += 1;
+            *skip_counts.entry("path_traversal".into()).or_insert(0) += 1;
             continue;
         }
 
-        let rel_path = match file_path.strip_prefix(&root) {
-            Ok(r) => r.to_string_lossy().replace('\\', "/"),
-            Err(_) => {
-                *skip_counts.get_mut("path_traversal").unwrap() += 1;
-                continue;
-            }
+        let Ok(rel_buf) = file_path.strip_prefix(&root) else {
+            *skip_counts.entry("path_traversal".into()).or_insert(0) += 1;
+            continue;
         };
+        let rel_path = rel_buf.to_string_lossy().replace('\\', "/");
 
-        if should_skip_file(&rel_path) {
-            *skip_counts.get_mut("skip_pattern").unwrap() += 1;
+        if should_skip_path(&rel_path) {
+            *skip_counts.entry("skip_pattern".into()).or_insert(0) += 1;
             continue;
         }
 
@@ -146,47 +167,42 @@ pub fn discover_local_files(
                 .matched_path_or_any_parents(&file_path, false)
                 .is_ignore()
         {
-            *skip_counts.get_mut("extra_ignore").unwrap() += 1;
+            *skip_counts.entry("extra_ignore".into()).or_insert(0) += 1;
             continue;
         }
 
         if is_secret_file(&rel_path) {
-            *skip_counts.get_mut("secret").unwrap() += 1;
+            *skip_counts.entry("secret".into()).or_insert(0) += 1;
             continue;
         }
 
-        let ext = file_path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        if !LANGUAGE_EXTENSIONS.contains_key(ext.as_str()) {
-            *skip_counts.get_mut("wrong_extension").unwrap() += 1;
+        if language_for_path(&file_path).is_none() {
+            *skip_counts.entry("wrong_extension".into()).or_insert(0) += 1;
             continue;
         }
 
         match fs::metadata(&file_path) {
             Ok(meta) if meta.len() > max_size => {
-                *skip_counts.get_mut("too_large").unwrap() += 1;
+                *skip_counts.entry("too_large".into()).or_insert(0) += 1;
                 continue;
             }
             Err(_) => {
-                *skip_counts.get_mut("unreadable").unwrap() += 1;
+                *skip_counts.entry("unreadable".into()).or_insert(0) += 1;
                 continue;
             }
-            _ => {}
+            Ok(_) => {}
         }
 
         if is_binary_file(&file_path) {
-            *skip_counts.get_mut("binary").unwrap() += 1;
+            *skip_counts.entry("binary".into()).or_insert(0) += 1;
             continue;
         }
 
         files.push(file_path);
     }
 
-    // File count limit with prioritization
     if files.len() > max_files {
-        *skip_counts.get_mut("file_limit").unwrap() = files.len() - max_files;
+        *skip_counts.entry("file_limit".into()).or_insert(0) = files.len() - max_files;
         let priority_dirs = ["src/", "lib/", "pkg/", "cmd/", "internal/"];
 
         files.sort_by(|a, b| {
@@ -218,217 +234,212 @@ pub fn discover_local_files(
         files.truncate(max_files);
     }
 
-    (files, warnings, skip_counts)
+    (files, skip_counts)
 }
 
+/// Indexes a local directory into the SQLite store (incremental by default).
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidPath`] if the directory does not exist or contains
+/// no supported source files, or [`Error::Storage`] on SQLite failures.
 pub fn index_folder(
     path: &str,
-    _use_ai_summaries: bool,
-    storage_path: Option<&str>,
-    extra_ignore_patterns: Option<&[String]>,
-    follow_symlinks: bool,
-    incremental: bool,
-) -> String {
-    let folder_path = match shellexpand::tilde(path) {
-        std::borrow::Cow::Borrowed(p) => PathBuf::from(p),
-        std::borrow::Cow::Owned(p) => PathBuf::from(p),
-    };
-    let folder_path = match folder_path.canonicalize() {
-        Ok(p) => p,
-        Err(_) => return format!("error: Folder not found: {path}"),
-    };
+    options: &IndexOptions,
+    store: &IndexStore,
+    format: OutputFormat,
+) -> Result<String> {
+    let expanded = PathBuf::from(shellexpand::tilde(path).as_ref());
+    let folder_path = expanded
+        .canonicalize()
+        .map_err(|_| Error::InvalidPath(format!("folder not found: {path}")))?;
 
     if !folder_path.is_dir() {
-        return format!("error: Path is not a directory: {path}");
+        return Err(Error::InvalidPath(format!(
+            "path is not a directory: {path}"
+        )));
     }
 
     let max_files = get_max_index_files(None);
-
-    let (source_files, _warnings, skip_counts) = discover_local_files(
+    let (source_files, skip_counts) = discover_local_files(
         &folder_path,
         Some(max_files),
         DEFAULT_MAX_FILE_SIZE,
-        extra_ignore_patterns,
-        follow_symlinks,
+        &options.extra_ignore_patterns,
+        options.follow_symlinks,
     );
 
     if source_files.is_empty() {
-        return "error: No source files found".to_string();
+        return Err(Error::InvalidInput(format!(
+            "no supported source files found in {}",
+            folder_path.display()
+        )));
     }
 
+    let repo_id = IndexStore::repo_id_for_path(&folder_path);
     let repo_name = folder_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let owner = "local";
-    let store = IndexStore::new(storage_path);
+        .unwrap_or_else(|| "repo".to_string());
+    let git_head = get_git_head(&folder_path).unwrap_or_default();
 
-    // Read all files
-    let mut current_files: HashMap<String, String> = HashMap::new();
+    let mut current_files: HashMap<String, (String, &'static str, String)> = HashMap::new();
     for file_path in &source_files {
         if !validate_path(&folder_path, file_path) {
             continue;
         }
-        let content = match fs::read_to_string(file_path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let rel_path = match file_path.strip_prefix(&folder_path) {
-            Ok(r) => r.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        let ext = file_path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        if !LANGUAGE_EXTENSIONS.contains_key(ext.as_str()) {
+        let Ok(content) = fs::read_to_string(file_path) else {
             continue;
-        }
-        current_files.insert(rel_path, content);
+        };
+        let Ok(rel_buf) = file_path.strip_prefix(&folder_path) else {
+            continue;
+        };
+        let Some(lang_key) = language_for_path(file_path) else {
+            continue;
+        };
+        let rel = rel_buf.to_string_lossy().replace('\\', "/");
+        let hash = file_hash(&content);
+        current_files.insert(rel, (content, lang_key, hash));
     }
 
-    // Incremental path
-    if incremental && store.load_index(owner, &repo_name).is_some() {
-        let (changed, new, deleted) = store.detect_changes(owner, &repo_name, &current_files);
+    // Incremental path when DB exists and `--full` was not requested.
+    if !options.full_rebuild
+        && let Ok(mut db) = store.open(&repo_id)
+    {
+        let old_hashes = db.file_hashes()?;
+        let old_set: HashSet<&String> = old_hashes.keys().collect();
+        let new_set: HashSet<&String> = current_files.keys().collect();
 
-        if changed.is_empty() && new.is_empty() && deleted.is_empty() {
-            return format!(
-                "repo: {owner}/{repo_name}\npath: {}\nstatus: No changes detected",
-                folder_path.display()
-            );
-        }
+        let added: Vec<String> = new_set.difference(&old_set).map(|s| (*s).clone()).collect();
+        let deleted: Vec<String> = old_set.difference(&new_set).map(|s| (*s).clone()).collect();
+        let changed: Vec<String> = old_set
+            .intersection(&new_set)
+            .filter(|fp| old_hashes[**fp] != current_files[**fp].2)
+            .map(|s| (*s).clone())
+            .collect();
 
-        let files_to_parse: std::collections::HashSet<&String> =
-            changed.iter().chain(new.iter()).collect();
-        let mut new_symbols = Vec::new();
-        let mut file_hashes_subset: HashMap<String, String> = HashMap::new();
-
-        for rel_path in &files_to_parse {
-            if let Some(content) = current_files.get(*rel_path) {
-                file_hashes_subset.insert((*rel_path).clone(), file_hash(content));
-                let ext_pos = rel_path.rfind('.');
-                let ext = ext_pos.map(|p| &rel_path[p..]).unwrap_or("");
-                if let Some(&language) = LANGUAGE_EXTENSIONS.get(ext) {
-                    let symbols = parse_file(content, rel_path, language);
-                    new_symbols.extend(symbols);
+        let mut upserts = Vec::new();
+        let mut no_symbols_files = 0usize;
+        for rel in changed.iter().chain(added.iter()) {
+            if let Some((content, lang_key, hash)) = current_files.get(rel) {
+                let payload = build_file_payload(rel, content, lang_key, hash);
+                if payload.symbols.is_empty() {
+                    no_symbols_files += 1;
                 }
+                upserts.push(payload);
             }
         }
 
-        // Summarize synchronously (no AI for now in blocking context)
-        crate::summarizer::summarize_symbols_simple(&mut new_symbols);
-
-        let git_head = get_git_head(&folder_path).unwrap_or_default();
-
-        let updated = store.incremental_save(
-            owner,
-            &repo_name,
-            &changed,
-            &new,
-            &deleted,
-            &new_symbols,
-            &file_hashes_subset,
-            &HashMap::new(),
-            &git_head,
-        );
-
-        let sym_count = updated.map(|u| u.symbols.len()).unwrap_or(0);
-        let skip_str = format_skip_counts(&skip_counts);
-        return format!(
-            "repo: {owner}/{repo_name}\npath: {}\nincremental: true\nchanged: {} | new: {} | deleted: {}\nsymbols: {sym_count}\nskipped: {skip_str}",
-            folder_path.display(),
-            changed.len(),
-            new.len(),
-            deleted.len(),
-        );
-    }
-
-    // Full index path
-    let mut all_symbols = Vec::new();
-    let mut languages: HashMap<String, usize> = HashMap::new();
-    let mut parsed_files = Vec::new();
-    let mut no_symbols_count = 0usize;
-
-    for (rel_path, content) in &current_files {
-        let ext_pos = rel_path.rfind('.');
-        let ext = ext_pos.map(|p| &rel_path[p..]).unwrap_or("");
-        let language = match LANGUAGE_EXTENSIONS.get(ext) {
-            Some(&l) => l,
-            None => continue,
+        let meta = if upserts.is_empty() && deleted.is_empty() {
+            db.touch_sync_epoch(chrono::Utc::now().timestamp(), &git_head)?;
+            db.load_meta()?
+        } else {
+            db.apply_incremental(&upserts, &deleted, &git_head)?
         };
 
-        let symbols = parse_file(content, rel_path, language);
-        if !symbols.is_empty() {
-            let file_language = symbols[0].language.clone();
-            *languages.entry(file_language).or_insert(0) += 1;
-            parsed_files.push(rel_path.clone());
-            all_symbols.extend(symbols);
-        } else {
-            no_symbols_count += 1;
+        let summary = IndexSummary {
+            repo: meta.repo_id,
+            path: meta.folder_path,
+            mode: "incremental".to_string(),
+            files: meta.file_count,
+            symbols: meta.symbol_count,
+            changed: changed.len(),
+            added: added.len(),
+            deleted: deleted.len(),
+            no_symbols_files,
+            languages: meta.languages,
+            skipped: skip_counts,
+        };
+        return render_index_summary(&summary, format);
+    }
+
+    // Full rebuild path.
+    let mut payloads = Vec::with_capacity(current_files.len());
+    let mut no_symbols_files = 0usize;
+    for (rel, (content, lang_key, hash)) in &current_files {
+        let payload = build_file_payload(rel, content, lang_key, hash);
+        if payload.symbols.is_empty() {
+            no_symbols_files += 1;
         }
+        payloads.push(payload);
     }
 
-    if all_symbols.is_empty() {
-        return "error: No symbols extracted from files".to_string();
-    }
-
-    // Summarize
-    crate::summarizer::summarize_symbols_simple(&mut all_symbols);
-
-    // Compute file hashes for all discovered files
-    let file_hashes: HashMap<String, String> = current_files
-        .iter()
-        .map(|(fp, content)| (fp.clone(), file_hash(content)))
-        .collect();
-
-    let result = store.save_index(
-        owner,
+    let mut db = store.open_or_create(&repo_id)?;
+    let meta = db.replace_all(
+        &repo_id,
         &repo_name,
         &folder_path.to_string_lossy(),
-        &parsed_files,
-        &all_symbols,
-        &languages,
-        &file_hashes,
-        &get_git_head(&folder_path).unwrap_or_default(),
-    );
+        &git_head,
+        &payloads,
+    )?;
 
-    match result {
-        Ok(_index) => {
-            let languages_str = languages
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let skip_str = format_skip_counts(&skip_counts);
-            let mut out = format!(
-                "repo: {owner}/{repo_name}\npath: {}\nfiles: {} | symbols: {}\nlanguages: {languages_str}\nskipped: {skip_str}",
-                folder_path.display(),
-                parsed_files.len(),
-                all_symbols.len(),
-            );
-            if no_symbols_count > 0 {
-                out.push_str(&format!("\nno_symbols_files: {no_symbols_count}"));
-            }
-            if skip_counts.get("file_limit").copied().unwrap_or(0) > 0 {
-                out.push_str(&format!(
-                    "\nnote: Folder has many files; indexed first {max_files}"
-                ));
-            }
-            out
-        }
-        Err(e) => format!("error: Indexing failed: {e}"),
+    let summary = IndexSummary {
+        repo: meta.repo_id,
+        path: meta.folder_path,
+        mode: "full".to_string(),
+        files: meta.file_count,
+        symbols: meta.symbol_count,
+        changed: 0,
+        added: meta.file_count,
+        deleted: 0,
+        no_symbols_files,
+        languages: meta.languages,
+        skipped: skip_counts,
+    };
+    render_index_summary(&summary, format)
+}
+
+fn build_file_payload(rel: &str, content: &str, lang_key: &str, hash: &str) -> FilePayload {
+    let mut parsed = parse_file(content, rel, lang_key);
+    summarize_symbols(&mut parsed.symbols);
+    let language = parsed.symbols.first().map_or_else(
+        || display_language(lang_key).to_string(),
+        |s| s.language.clone(),
+    );
+    FilePayload {
+        path: rel.to_string(),
+        language,
+        content_hash: hash.to_string(),
+        symbols: parsed.symbols,
+        imports: parsed.imports,
+        imports_text: parsed.imports_text,
+        references: parsed.references,
     }
 }
 
-fn format_skip_counts(counts: &HashMap<String, usize>) -> String {
-    let mut nonzero: Vec<(&String, &usize)> = counts.iter().filter(|(_, v)| **v > 0).collect();
-    if nonzero.is_empty() {
-        return "none".to_string();
+fn render_index_summary(summary: &IndexSummary, format: OutputFormat) -> Result<String> {
+    render_structured(summary, format, || {
+        let langs = summary
+            .languages
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "repo: {}\npath: {}\nmode: {}\nfiles: {} | symbols: {}\nchanged: {} | added: {} | deleted: {}\nlanguages: {langs}",
+            summary.repo,
+            summary.path,
+            summary.mode,
+            summary.files,
+            summary.symbols,
+            summary.changed,
+            summary.added,
+            summary.deleted,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_skip_path_segment_aware() {
+        assert!(should_skip_path("build/output.js"));
+        assert!(should_skip_path("sub/node_modules/pkg/index.js"));
+        assert!(should_skip_path("dist/app.min.js"));
+        assert!(!should_skip_path("src/rebuild/runner.rs"));
+        assert!(!should_skip_path("src/proto/codec.rs"));
+        assert!(!should_skip_path("src/migrations/init.rs"));
     }
-    nonzero.sort_by_key(|(k, _)| *k);
-    nonzero
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
