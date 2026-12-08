@@ -3,9 +3,11 @@
 use crate::error::{Error, Result};
 use crate::format::OutputFormat;
 use crate::storage::IndexStore;
-use crate::tools::graph::{find_importers, find_references};
+use crate::tools::graph::{
+    ReferenceOptions, ReferenceScope, ReferenceView, find_importers, find_references,
+};
 use crate::tools::index_folder::{IndexOptions, index_folder};
-use crate::tools::outline::{get_file_outline, get_repo_outline};
+use crate::tools::outline::{get_files_outline, get_repo_outline};
 use crate::tools::repos::{drop_repo, list_repos};
 use crate::tools::search::{FindOptions, find_symbols, grep_text};
 use crate::tools::show::{ShowOptions, show_symbols, slice_file};
@@ -84,10 +86,10 @@ pub enum Command {
         target: Option<String>,
     },
 
-    /// Show repository overview (no file) or hierarchical symbol outline (with file).
+    /// Show repository overview (no files) or symbol outline for one or more files.
     Outline {
-        /// Optional relative file path within the repository.
-        file: Option<String>,
+        /// Optional relative file paths within the repository.
+        files: Vec<String>,
     },
 
     /// Show the indexed file tree, optionally filtered by a path prefix.
@@ -164,8 +166,11 @@ pub enum Command {
     Refs {
         /// Symbol name or full symbol ID.
         symbol: String,
-        /// Maximum number of references to return.
-        #[arg(short = 'n', long = "limit", default_value_t = 50)]
+        /// Group matches by file with counts, line numbers, and caller names.
+        #[arg(long)]
+        summary: bool,
+        /// Maximum number of matches (or files with `--summary`) to return.
+        #[arg(short = 'n', long = "limit", default_value_t = 100)]
         limit: usize,
     },
 
@@ -173,8 +178,11 @@ pub enum Command {
     Callers {
         /// Symbol name or full symbol ID.
         symbol: String,
-        /// Maximum number of call sites to return.
-        #[arg(short = 'n', long = "limit", default_value_t = 50)]
+        /// Group call sites by file with counts, line numbers, and caller names.
+        #[arg(long)]
+        summary: bool,
+        /// Maximum number of call sites (or files with `--summary`) to return.
+        #[arg(short = 'n', long = "limit", default_value_t = 100)]
         limit: usize,
     },
 
@@ -273,21 +281,24 @@ pub fn run_in_dir(cli: Cli, cwd: &Path) -> Result<String> {
             &store,
             cli.format.unwrap_or(OutputFormat::Toon),
         ),
-        Command::Outline { file } => match file {
-            Some(f) => get_file_outline(
-                repo_arg,
-                &f,
-                cwd,
-                &store,
-                cli.format.unwrap_or(OutputFormat::Toon),
-            ),
-            None => get_repo_outline(
-                repo_arg,
-                cwd,
-                &store,
-                cli.format.unwrap_or(OutputFormat::Toon),
-            ),
-        },
+        Command::Outline { files } => {
+            if files.is_empty() {
+                get_repo_outline(
+                    repo_arg,
+                    cwd,
+                    &store,
+                    cli.format.unwrap_or(OutputFormat::Toon),
+                )
+            } else {
+                get_files_outline(
+                    repo_arg,
+                    &files,
+                    cwd,
+                    &store,
+                    cli.format.unwrap_or(OutputFormat::Toon),
+                )
+            }
+        }
         Command::Tree { prefix } => get_file_tree(
             repo_arg,
             &prefix,
@@ -362,20 +373,42 @@ pub fn run_in_dir(cli: Cli, cwd: &Path) -> Result<String> {
             &store,
             cli.format.unwrap_or(OutputFormat::Toon),
         ),
-        Command::Refs { symbol, limit } => find_references(
+        Command::Refs {
+            symbol,
+            summary,
+            limit,
+        } => find_references(
             repo_arg,
             &symbol,
-            false,
-            limit,
+            ReferenceOptions {
+                scope: ReferenceScope::All,
+                view: if summary {
+                    ReferenceView::Summary
+                } else {
+                    ReferenceView::Detailed
+                },
+                max_results: limit,
+            },
             cwd,
             &store,
             cli.format.unwrap_or(OutputFormat::Toon),
         ),
-        Command::Callers { symbol, limit } => find_references(
+        Command::Callers {
+            symbol,
+            summary,
+            limit,
+        } => find_references(
             repo_arg,
             &symbol,
-            true,
-            limit,
+            ReferenceOptions {
+                scope: ReferenceScope::Calls,
+                view: if summary {
+                    ReferenceView::Summary
+                } else {
+                    ReferenceView::Detailed
+                },
+                max_results: limit,
+            },
             cwd,
             &store,
             cli.format.unwrap_or(OutputFormat::Toon),

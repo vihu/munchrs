@@ -128,6 +128,18 @@ fn test_full_cli_workflow_toon_json_bundle_slice_graph_and_skill() {
         toon_format::decode_default(&String::from_utf8_lossy(&file_outline.stdout)).unwrap();
     assert_eq!(fo_val["symbols"][0]["name"], "Button");
 
+    let multi_outline = run_cli(
+        repo.path(),
+        store.path(),
+        &["outline", "src/auth.rs", "src/Button.tsx"],
+    );
+    assert!(multi_outline.status.success());
+    let mo_val: serde_json::Value =
+        toon_format::decode_default(&String::from_utf8_lossy(&multi_outline.stdout)).unwrap();
+    assert_eq!(mo_val["count"], 2);
+    assert_eq!(mo_val["files"][0]["file"], "src/auth.rs");
+    assert_eq!(mo_val["files"][1]["file"], "src/Button.tsx");
+
     // 4. Tree command.
     let tree = run_cli(repo.path(), store.path(), &["tree", "src/"]);
     assert!(tree.status.success());
@@ -183,11 +195,25 @@ fn test_full_cli_workflow_toon_json_bundle_slice_graph_and_skill() {
     assert!(callers.status.success());
     let callers_val: serde_json::Value =
         toon_format::decode_default(&String::from_utf8_lossy(&callers.stdout)).unwrap();
+    assert_eq!(callers_val["total"], 1);
     assert_eq!(callers_val["references"][0]["file"], "src/main.rs");
     assert_eq!(
         callers_val["references"][0]["caller"],
         "src/main.rs::main#function"
     );
+
+    let callers_summary = run_cli(
+        repo.path(),
+        store.path(),
+        &["callers", "verify_token", "--summary"],
+    );
+    assert!(callers_summary.status.success());
+    let cs_val: serde_json::Value =
+        toon_format::decode_default(&String::from_utf8_lossy(&callers_summary.stdout)).unwrap();
+    assert_eq!(cs_val["total_refs"], 1);
+    assert_eq!(cs_val["total_files"], 1);
+    assert_eq!(cs_val["files"][0]["file"], "src/main.rs");
+    assert_eq!(cs_val["files"][0]["callers"], "main");
 
     let refs = run_cli(repo.path(), store.path(), &["refs", "check_signature"]);
     assert!(refs.status.success());

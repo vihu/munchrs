@@ -115,6 +115,19 @@ pub struct ReferenceMatch {
     pub kind: String,
 }
 
+/// Per-file grouped summary of symbol references or call sites.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReferenceFileSummary {
+    /// File containing the references.
+    pub file: String,
+    /// Total matching occurrences in this file.
+    pub count: usize,
+    /// Comma-separated sorted line numbers in this file.
+    pub lines: String,
+    /// Comma-separated unique enclosing caller names in this file.
+    pub callers: String,
+}
+
 /// Manages per-repository SQLite WAL databases under `~/.munchrs/repos/`.
 #[derive(Debug, Clone)]
 pub struct IndexStore {
@@ -761,7 +774,8 @@ impl RepoDb {
         Ok(matches)
     }
 
-    /// Finds symbol references or call sites matching `symbol_name`.
+    /// Finds symbol references or call sites matching `symbol_name`, returning
+    /// the bounded matches alongside the total matching count.
     ///
     /// # Errors
     ///
@@ -771,10 +785,19 @@ impl RepoDb {
         symbol_name: &str,
         only_calls: bool,
         max_results: usize,
-    ) -> Result<Vec<ReferenceMatch>> {
+    ) -> Result<(Vec<ReferenceMatch>, usize)> {
         // Allow passing either a bare symbol name or a full symbol ID.
         let target_name = extract_name_from_query(symbol_name);
         let kind_filter: Option<&str> = if only_calls { Some("call") } else { None };
+
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM symbol_refs
+             WHERE target_name = ?1
+               AND (?2 IS NULL OR kind = ?2)",
+            params![target_name, kind_filter],
+            |row| row.get(0),
+        )?;
 
         let mut stmt = self.conn.prepare(
             "SELECT source_file, line, COALESCE(caller_symbol_id, ''), target_name, kind
@@ -801,7 +824,69 @@ impl RepoDb {
         for row in rows {
             out.push(row?);
         }
-        Ok(out)
+        Ok((out, total.max(0) as usize))
+    }
+
+    /// Groups all references or call sites for `symbol_name` by file, returning
+    /// per-file summaries alongside `(total_refs, total_files)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] on SQLite failures.
+    pub fn summarize_references(
+        &self,
+        symbol_name: &str,
+        only_calls: bool,
+        max_files: usize,
+    ) -> Result<(Vec<ReferenceFileSummary>, usize, usize)> {
+        let target_name = extract_name_from_query(symbol_name);
+        let kind_filter: Option<&str> = if only_calls { Some("call") } else { None };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT source_file, line, COALESCE(caller_symbol_id, '')
+             FROM symbol_refs
+             WHERE target_name = ?1
+               AND (?2 IS NULL OR kind = ?2)
+             ORDER BY source_file ASC, line ASC",
+        )?;
+        let rows = stmt.query_map(params![target_name, kind_filter], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as usize,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+
+        let mut grouped: BTreeMap<String, (Vec<usize>, Vec<String>)> = BTreeMap::new();
+        let mut total_refs = 0usize;
+        for row in rows {
+            let (file, line, caller_id) = row?;
+            total_refs += 1;
+            let entry = grouped.entry(file).or_default();
+            entry.0.push(line);
+            let caller_label = short_caller_label(&caller_id);
+            if !caller_label.is_empty() && !entry.1.contains(&caller_label) {
+                entry.1.push(caller_label);
+            }
+        }
+
+        let total_files = grouped.len();
+        let mut summaries: Vec<ReferenceFileSummary> = grouped
+            .into_iter()
+            .map(|(file, (lines, callers))| ReferenceFileSummary {
+                file,
+                count: lines.len(),
+                lines: lines
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                callers: callers.join(","),
+            })
+            .collect();
+        summaries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.file.cmp(&b.file)));
+        summaries.truncate(max_files);
+        Ok((summaries, total_refs, total_files))
     }
 }
 
@@ -1164,6 +1249,18 @@ fn extract_name_from_query(query: &str) -> &str {
     trimmed
 }
 
+fn short_caller_label(caller_id: &str) -> String {
+    if caller_id.is_empty() {
+        return String::new();
+    }
+    let after_file = caller_id.split_once("::").map_or(caller_id, |(_, r)| r);
+    after_file
+        .split('#')
+        .next()
+        .unwrap_or(after_file)
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,7 +1334,8 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(hits[0].name, "verify_token");
 
-        let callers = db.find_references("check_sig", true, 10).unwrap();
+        let (callers, total_callers) = db.find_references("check_sig", true, 10).unwrap();
+        assert_eq!(total_callers, 1);
         assert_eq!(callers.len(), 1);
         assert_eq!(callers[0].caller, "src/auth.rs::verify_token#function");
 
@@ -1250,6 +1348,7 @@ mod tests {
         assert!(
             db.find_references("check_sig", true, 10)
                 .unwrap()
+                .0
                 .is_empty()
         );
     }

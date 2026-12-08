@@ -1,67 +1,55 @@
 ---
 name: munchrs
-description: Token-efficient codebase exploration CLI using tree-sitter AST indexes, FTS5 symbol search, context bundles, and call/import graphs. Use when exploring unfamiliar repositories, locating functions or types, checking callers/importers before refactoring, or reading targeted symbols instead of whole files.
+description: Token-efficient codebase exploration CLI using tree-sitter AST indexes, FTS5 symbol search, context bundles, and call/import graphs. Use when exploring repositories, locating symbols, checking callers or importers before refactoring, or reading targeted symbols instead of whole files.
 license: MIT
 allowed-tools: "Bash(munchrs *)"
 ---
 
 # Exploring codebases with `munchrs`
 
-Prefer `munchrs` over reading entire source files when exploring or navigating a codebase. `munchrs` keeps a local SQLite WAL index per repository under `~/.munchrs/repos/`, auto-resolves the current working directory, and syncs git changes automatically on read.
+Prefer `munchrs` over reading whole source files. It keeps a per-repo SQLite WAL index under `~/.munchrs/repos/`, auto-resolves the current working directory, and syncs git changes on read. Batch multi-file outlines and multi-symbol reads to minimize shell turns.
 
-## Core workflow
+## Workflow
 
-1. **Ensure the repo is indexed (first run only):**
+1. **Index once (incremental by default; `--full` rebuilds):**
    ```sh
    munchrs index
    ```
-   Incremental by default. Use `munchrs index --full` to rebuild from scratch.
 
-2. **Orient in one call:**
+2. **Orient (repo overview, directory tree, and batched file outlines):**
    ```sh
    munchrs outline
    munchrs tree src/
+   munchrs outline src/main.rs src/lib.rs src/db.rs
    ```
 
-3. **Find symbols by name, kind, language, or file glob:**
+3. **Locate symbols (FTS5/BM25):**
    ```sh
    munchrs find "parse_file" --kind function
    munchrs find "Store" --lang rust --glob "src/storage/**"
    ```
 
-4. **Inspect a file's structure without reading its body:**
+4. **Fetch exact symbol source (batch IDs; add `--bundle` for top-level imports):**
    ```sh
-   munchrs outline src/storage/db.rs
+   munchrs show "<id1>" "<id2>" --bundle --context 3
    ```
 
-5. **Fetch exact symbol source (and imports for safe editing):**
-   ```sh
-   munchrs show "src/storage/db.rs::IndexStore.open#method" --bundle
-   munchrs show "<id1>" "<id2>" --context 5
-   ```
-   Pass `--verify` to confirm the file on disk matches the indexed symbol hash.
-
-6. **Check refactor impact before editing:**
+5. **Trace blast radius before refactoring (`--summary` groups counts and lines per file):**
    ```sh
    munchrs importers src/storage/db.rs
-   munchrs callers parse_file
-   munchrs refs RepoMeta
+   munchrs callers parse_file --summary
+   munchrs refs Slug --summary
    ```
 
-7. **Fallbacks for non-symbol files, comments, or string literals:**
+6. **Fallbacks for literals, comments, or non-symbol files:**
    ```sh
    munchrs grep "SCHEMA_VERSION" --glob "*.rs"
    munchrs slice Cargo.toml 1:40
    ```
 
-## Output formats and flags
+## Formats and limits
 
-- Structured commands (`index`, `repos`, `outline`, `tree`, `find`, `grep`, `importers`, `refs`, `callers`) output compact TOON v4.4 by default (`--format toon|json|plain`).
-- Code commands (`show`, `slice`) output plain readable blocks by default; pass `--format json` or `--format toon` for machine parsing.
-- Omit `-r/--repo` when running inside an indexed repository. Pass `-r <name-or-id>` to query another indexed repo.
-- Run `munchrs repos` to list indexed repos and `munchrs drop` to remove an index.
-
-## Limits to keep in mind
-
-- `importers`, `refs`, and `callers` use static tree-sitter AST matching (import statements, call nodes, and type identifiers), not full type-checker resolution. Verify dynamic dispatch or overloaded names with `munchrs grep`.
-- Automatic git sync refreshes up to 50 changed files on read. If more than 50 files changed, `munchrs` prints a notice to `stderr` advising `munchrs index`.
+- Structured commands output TOON v4.4 (`--format toon|json|plain`); `show` and `slice` default to plain text.
+- Omit `-r/--repo` inside an indexed repo; pass `-r <name-or-id>` for another repo. Use `munchrs repos` and `munchrs drop`.
+- `importers`, `refs`, and `callers` use static AST matching (imports, calls, type annotations, and `Type::method` qualifiers), not full type-checking. Verify dynamic dispatch or overloaded names with `munchrs grep`.
+- Auto git sync refreshes up to 50 dirty files on read; above 50, `munchrs` writes a refresh notice to `stderr`.

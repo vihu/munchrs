@@ -902,10 +902,16 @@ export const Badge = ({ text }: { text: string }) => <span>{text}</span>;
 use crate::storage::{IndexStore, RepoMeta};
 
 pub fn run() {
+    let _ = Slug::parse("abc");
     helper_call();
 }
 
 fn helper_call() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+}
 "#;
         let parsed = parse_file(code, "src/lib.rs", "rust");
         assert!(
@@ -919,6 +925,19 @@ fn helper_call() {}
                 .imports
                 .iter()
                 .any(|i| i.target == "crate::storage::RepoMeta")
+        );
+        assert!(
+            !parsed.imports_text.contains("use super::*;"),
+            "test module imports should not appear in bundle imports_text: {}",
+            parsed.imports_text
+        );
+        assert!(
+            parsed
+                .references
+                .iter()
+                .any(|r| r.target_name == "Slug" && r.kind == crate::parser::ReferenceKind::Ref),
+            "expected qualifier ref for Slug::parse, got {:?}",
+            parsed.references
         );
         assert!(
             parsed

@@ -1,8 +1,8 @@
-//! Repository-level overview and file-level symbol outline commands.
+//! Repository-level overview and single/multi-file symbol outline commands.
 
 use crate::error::Result;
 use crate::format::{OutputFormat, format_symbol_nodes, render_structured};
-use crate::parser::build_symbol_tree;
+use crate::parser::{Symbol, build_symbol_tree};
 use crate::storage::IndexStore;
 use crate::tools::{SyncMode, open_repo};
 use serde::Serialize;
@@ -44,6 +44,20 @@ struct FileOutlineResponse {
     file: String,
     language: String,
     symbols: Vec<OutlineSymbolRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct FileOutlineSection {
+    file: String,
+    language: String,
+    symbols: Vec<OutlineSymbolRow>,
+}
+
+#[derive(Debug, Serialize)]
+struct MultiFileOutlineResponse {
+    repo: String,
+    count: usize,
+    files: Vec<FileOutlineSection>,
 }
 
 /// Returns a high-level overview of the repository: file counts, languages,
@@ -147,7 +161,70 @@ pub fn get_file_outline(
         .map(|s| s.language.clone())
         .unwrap_or_default();
 
-    let rows: Vec<OutlineSymbolRow> = symbols
+    let resp = FileOutlineResponse {
+        repo: meta.repo_id,
+        file: normalized.to_string(),
+        language,
+        symbols: to_outline_rows(&symbols),
+    };
+
+    render_structured(&resp, format, || {
+        format_plain_file_section(&resp.repo, &resp.file, &resp.language, &symbols)
+    })
+}
+
+/// Returns symbol outlines for multiple files in a single SQLite session.
+///
+/// # Errors
+///
+/// Returns an error if the repository is not indexed or SQLite queries fail.
+pub fn get_files_outline(
+    repo_arg: Option<&str>,
+    file_paths: &[String],
+    cwd: &Path,
+    store: &IndexStore,
+    format: OutputFormat,
+) -> Result<String> {
+    if file_paths.len() == 1 {
+        return get_file_outline(repo_arg, &file_paths[0], cwd, store, format);
+    }
+
+    let (meta, db) = open_repo(repo_arg, cwd, store, SyncMode::Auto)?;
+    let mut sections = Vec::with_capacity(file_paths.len());
+    let mut raw_symbols: Vec<(String, String, Vec<Symbol>)> = Vec::with_capacity(file_paths.len());
+
+    for file_path in file_paths {
+        let normalized = file_path.trim().trim_start_matches("./");
+        let symbols = db.symbols_in_file(normalized)?;
+        let language = symbols
+            .first()
+            .map(|s| s.language.clone())
+            .unwrap_or_default();
+        sections.push(FileOutlineSection {
+            file: normalized.to_string(),
+            language: language.clone(),
+            symbols: to_outline_rows(&symbols),
+        });
+        raw_symbols.push((normalized.to_string(), language, symbols));
+    }
+
+    let resp = MultiFileOutlineResponse {
+        repo: meta.repo_id,
+        count: sections.len(),
+        files: sections,
+    };
+
+    render_structured(&resp, format, || {
+        raw_symbols
+            .iter()
+            .map(|(file, lang, syms)| format_plain_file_section(&resp.repo, file, lang, syms))
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n")
+    })
+}
+
+fn to_outline_rows(symbols: &[Symbol]) -> Vec<OutlineSymbolRow> {
+    symbols
         .iter()
         .map(|s| OutlineSymbolRow {
             id: s.id.clone(),
@@ -158,26 +235,16 @@ pub fn get_file_outline(
             signature: s.signature.clone(),
             parent: s.parent.clone().unwrap_or_default(),
         })
-        .collect();
+        .collect()
+}
 
-    let resp = FileOutlineResponse {
-        repo: meta.repo_id,
-        file: normalized.to_string(),
-        language,
-        symbols: rows,
-    };
-
-    render_structured(&resp, format, || {
-        if symbols.is_empty() {
-            return format!("repo: {} | file: {}\n\n(no symbols)", resp.repo, resp.file);
-        }
-        let tree = build_symbol_tree(&symbols);
-        format!(
-            "repo: {} | file: {} | language: {}\n\n{}",
-            resp.repo,
-            resp.file,
-            resp.language,
-            format_symbol_nodes(&tree, 0).trim_end()
-        )
-    })
+fn format_plain_file_section(repo: &str, file: &str, language: &str, symbols: &[Symbol]) -> String {
+    if symbols.is_empty() {
+        return format!("repo: {repo} | file: {file}\n\n(no symbols)");
+    }
+    let tree = build_symbol_tree(symbols);
+    format!(
+        "repo: {repo} | file: {file} | language: {language}\n\n{}",
+        format_symbol_nodes(&tree, 0).trim_end()
+    )
 }

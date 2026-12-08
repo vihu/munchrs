@@ -50,6 +50,7 @@ pub(crate) fn extract_graph_info(
         source_bytes,
         language,
         symbols,
+        false,
         &mut imports,
         &mut raw_import_lines,
         &mut references,
@@ -66,18 +67,23 @@ fn walk_graph(
     source_bytes: &[u8],
     language: &str,
     symbols: &[Symbol],
+    in_test_mod: bool,
     imports: &mut Vec<ImportRef>,
     raw_import_lines: &mut Vec<String>,
     references: &mut Vec<SymbolRef>,
     seen_refs: &mut HashSet<(Option<String>, String, &'static str, usize)>,
 ) {
     let kind = node.kind();
+    let in_test_mod =
+        in_test_mod || (language == "rust" && is_rust_test_module(node, source_bytes));
 
     if is_import_node(node, source_bytes, language) {
         let raw = node_text(node, source_bytes);
         let line = node.start_position().row + 1;
         if !raw.is_empty() {
-            raw_import_lines.push(raw.clone());
+            if !in_test_mod {
+                raw_import_lines.push(raw.clone());
+            }
             for target in extract_import_targets(&raw, language) {
                 imports.push(ImportRef {
                     target,
@@ -90,19 +96,33 @@ fn walk_graph(
     }
 
     if CALL_NODE_KINDS.contains(&kind) {
-        if let Some(callee) = extract_callee_name(node, source_bytes, language)
-            && is_useful_identifier(&callee)
-        {
+        if let Some((qualifier, callee)) = extract_callee_parts(node, source_bytes, language) {
             let line = node.start_position().row + 1;
             let caller = enclosing_symbol_id(symbols, node.start_byte());
-            let key = (caller.clone(), callee.clone(), "call", line);
-            if seen_refs.insert(key) {
-                references.push(SymbolRef {
-                    caller_symbol_id: caller,
-                    target_name: callee,
-                    kind: ReferenceKind::Call,
-                    line,
-                });
+            if is_useful_identifier(&callee) {
+                let key = (caller.clone(), callee.clone(), "call", line);
+                if seen_refs.insert(key) {
+                    references.push(SymbolRef {
+                        caller_symbol_id: caller.clone(),
+                        target_name: callee,
+                        kind: ReferenceKind::Call,
+                        line,
+                    });
+                }
+            }
+            if let Some(qual) = qualifier
+                && is_useful_identifier(&qual)
+                && !symbols.iter().any(|s| s.line == line && s.name == qual)
+            {
+                let key = (caller.clone(), qual.clone(), "ref", line);
+                if seen_refs.insert(key) {
+                    references.push(SymbolRef {
+                        caller_symbol_id: caller,
+                        target_name: qual,
+                        kind: ReferenceKind::Ref,
+                        line,
+                    });
+                }
             }
         }
     } else if REF_NODE_KINDS.contains(&kind) {
@@ -124,6 +144,26 @@ fn walk_graph(
                 }
             }
         }
+    } else if matches!(kind, "scoped_identifier" | "qualified_identifier") {
+        let raw_text = node_text(node, source_bytes);
+        if let Some(qual) = extract_type_qualifier(&raw_text)
+            && is_useful_identifier(&qual)
+        {
+            let line = node.start_position().row + 1;
+            let caller = enclosing_symbol_id(symbols, node.start_byte());
+            let is_self_decl = symbols.iter().any(|s| s.line == line && s.name == qual);
+            if !is_self_decl {
+                let key = (caller.clone(), qual.clone(), "ref", line);
+                if seen_refs.insert(key) {
+                    references.push(SymbolRef {
+                        caller_symbol_id: caller,
+                        target_name: qual,
+                        kind: ReferenceKind::Ref,
+                        line,
+                    });
+                }
+            }
+        }
     }
 
     let mut cursor = node.walk();
@@ -133,12 +173,32 @@ fn walk_graph(
             source_bytes,
             language,
             symbols,
+            in_test_mod,
             imports,
             raw_import_lines,
             references,
             seen_refs,
         );
     }
+}
+
+fn is_rust_test_module(node: Node<'_>, source_bytes: &[u8]) -> bool {
+    if node.kind() != "mod_item" {
+        return false;
+    }
+    let mut prev = node.prev_named_sibling();
+    while let Some(p) = prev {
+        if p.kind() == "attribute_item" {
+            let text = node_text(p, source_bytes);
+            if text.contains("cfg(test)") {
+                return true;
+            }
+            prev = p.prev_named_sibling();
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 fn is_import_node(node: Node<'_>, source_bytes: &[u8], language: &str) -> bool {
@@ -316,7 +376,11 @@ fn extract_elixir_import_targets(trimmed: &str) -> Vec<String> {
     }
 }
 
-fn extract_callee_name(node: Node<'_>, source_bytes: &[u8], language: &str) -> Option<String> {
+fn extract_callee_parts(
+    node: Node<'_>,
+    source_bytes: &[u8],
+    language: &str,
+) -> Option<(Option<String>, String)> {
     // Skip Elixir definition macros handled as symbols rather than runtime calls.
     if language == "elixir" && node.kind() == "call" {
         let first = node.child(0)?;
@@ -337,7 +401,7 @@ fn extract_callee_name(node: Node<'_>, source_bytes: &[u8], language: &str) -> O
         ) {
             return None;
         }
-        return Some(extract_last_segment(&text));
+        return Some((extract_type_qualifier(&text), extract_last_segment(&text)));
     }
 
     let callee_node = node
@@ -348,7 +412,35 @@ fn extract_callee_name(node: Node<'_>, source_bytes: &[u8], language: &str) -> O
 
     let raw = node_text(callee_node, source_bytes);
     let name = extract_last_segment(&raw);
-    if name.is_empty() { None } else { Some(name) }
+    if name.is_empty() {
+        None
+    } else {
+        Some((extract_type_qualifier(&raw), name))
+    }
+}
+
+/// Extracts an uppercase type or module qualifier immediately preceding a method
+/// or variant name (for example `Slug` from `Slug::parse` or `crate::Slug::new`).
+fn extract_type_qualifier(raw: &str) -> Option<String> {
+    let without_generics = raw.split('<').next().unwrap_or(raw).trim();
+    let segments: Vec<&str> = without_generics
+        .split(['.', ':', '/'])
+        .map(|s| s.trim().trim_start_matches("->").trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let prev = segments[segments.len() - 2];
+    let clean: String = prev
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if clean.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        Some(clean)
+    } else {
+        None
+    }
 }
 
 fn extract_last_segment(raw: &str) -> String {

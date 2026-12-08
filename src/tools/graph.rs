@@ -2,10 +2,40 @@
 
 use crate::error::Result;
 use crate::format::{OutputFormat, render_structured};
-use crate::storage::{ImporterMatch, IndexStore, ReferenceMatch};
+use crate::storage::{ImporterMatch, IndexStore, ReferenceFileSummary, ReferenceMatch};
 use crate::tools::{SyncMode, open_repo};
 use serde::Serialize;
 use std::path::Path;
+
+/// Controls whether `refs`/`callers` returns detailed rows or a per-file
+/// summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceView {
+    /// One row per matching occurrence.
+    Detailed,
+    /// Grouped counts, lines, and callers per file.
+    Summary,
+}
+
+/// Controls whether to return all references or only call sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceScope {
+    /// All AST references and call sites.
+    All,
+    /// Only call sites invoking the symbol.
+    Calls,
+}
+
+/// Query options for `find_references`.
+#[derive(Debug, Clone, Copy)]
+pub struct ReferenceOptions {
+    /// Reference scope (all references vs call sites only).
+    pub scope: ReferenceScope,
+    /// Output granularity (detailed rows vs per-file summary).
+    pub view: ReferenceView,
+    /// Maximum number of matches (or files in summary mode) to return.
+    pub max_results: usize,
+}
 
 #[derive(Debug, Serialize)]
 struct ImportersResponse {
@@ -20,8 +50,19 @@ struct ReferencesResponse {
     repo: String,
     symbol: String,
     mode: String,
-    count: usize,
+    returned: usize,
+    total: usize,
     references: Vec<ReferenceMatch>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReferencesSummaryResponse {
+    repo: String,
+    symbol: String,
+    mode: String,
+    total_refs: usize,
+    total_files: usize,
+    files: Vec<ReferenceFileSummary>,
 }
 
 /// Finds files in the repository that import `target_file` or module path.
@@ -37,7 +78,7 @@ pub fn find_importers(
     store: &IndexStore,
     format: OutputFormat,
 ) -> Result<String> {
-    let max_results = max_results.clamp(1, 200);
+    let max_results = max_results.clamp(1, 500);
     let (meta, db) = open_repo(repo_arg, cwd, store, SyncMode::Auto)?;
     let importers = db.find_importers(target_file, max_results)?;
 
@@ -63,8 +104,7 @@ pub fn find_importers(
     })
 }
 
-/// Finds all references (`only_calls = false`) or call sites (`only_calls = true`)
-/// for a symbol name or symbol ID.
+/// Finds references or call sites for a symbol name or symbol ID.
 ///
 /// # Errors
 ///
@@ -72,29 +112,56 @@ pub fn find_importers(
 pub fn find_references(
     repo_arg: Option<&str>,
     symbol: &str,
-    only_calls: bool,
-    max_results: usize,
+    options: ReferenceOptions,
     cwd: &Path,
     store: &IndexStore,
     format: OutputFormat,
 ) -> Result<String> {
-    let max_results = max_results.clamp(1, 200);
+    let only_calls = options.scope == ReferenceScope::Calls;
+    let max_results = options.max_results.clamp(1, 500);
     let (meta, db) = open_repo(repo_arg, cwd, store, SyncMode::Auto)?;
-    let references = db.find_references(symbol, only_calls, max_results)?;
-
     let mode = if only_calls { "callers" } else { "refs" };
+
+    if options.view == ReferenceView::Summary {
+        let (files, total_refs, total_files) =
+            db.summarize_references(symbol, only_calls, max_results)?;
+        let resp = ReferencesSummaryResponse {
+            repo: meta.repo_id,
+            symbol: symbol.to_string(),
+            mode: mode.to_string(),
+            total_refs,
+            total_files,
+            files,
+        };
+        return render_structured(&resp, format, || {
+            let mut lines = vec![format!(
+                "repo: {} | symbol: {} | {mode}: {} in {} files",
+                resp.repo, resp.symbol, resp.total_refs, resp.total_files
+            )];
+            for f in &resp.files {
+                lines.push(format!(
+                    "- {} ({}x, lines: {}) [{}]",
+                    f.file, f.count, f.lines, f.callers
+                ));
+            }
+            lines.join("\n")
+        });
+    }
+
+    let (references, total) = db.find_references(symbol, only_calls, max_results)?;
     let resp = ReferencesResponse {
         repo: meta.repo_id,
         symbol: symbol.to_string(),
         mode: mode.to_string(),
-        count: references.len(),
+        returned: references.len(),
+        total,
         references,
     };
 
     render_structured(&resp, format, || {
         let mut lines = vec![format!(
-            "repo: {} | symbol: {} | {mode}: {}",
-            resp.repo, resp.symbol, resp.count
+            "repo: {} | symbol: {} | {mode}: {}/{}",
+            resp.repo, resp.symbol, resp.returned, resp.total
         )];
         for r in &resp.references {
             let caller = if r.caller.is_empty() {
